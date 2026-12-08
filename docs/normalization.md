@@ -1,0 +1,33 @@
+# Text normalisation for scoring
+
+Every reference and every hypothesis, for every model and test set, goes through `odia_asr.normalize.normalize` before
+WER and CER are computed. Change the code and this page together.
+
+## Rules, in order
+
+1. Drop invisible format characters (Unicode category Cf): zero-width joiner and non-joiner, zero-width space,
+   byte-order mark, soft hyphen, direction marks.
+2. Unicode NFC. The precomposed nukta letters U+0B5C and U+0B5D become letter + nukta, the form Common Voice uses.
+3. Odia digits ୦-୯ become ASCII digits 0-9. Numbers written as words stay words; numbers are not converted between
+   digits and words.
+4. Case-fold. Only Latin letters change, which matters for Odia-English mixed text.
+5. Punctuation (Unicode P*), symbols (S*), separators (Z*) and control characters (Cc) become spaces: the danda `।` and
+   double danda `॥`, a `|` used as a danda, quotes, apostrophes, hyphens and dashes. So `ଧୀରେ-ଧୀରେ` scores as two words.
+6. Runs of spaces become one space; leading and trailing spaces go.
+
+Odia vowel signs, virama, nukta, candrabindu, anusvara and visarga are combining marks (M*) and are kept. This matters:
+Whisper's `BasicTextNormalizer` turns every combining mark into a space, which splits Odia words apart and changes WER.
+Do not use it for Odia, and check which normaliser a published number used before comparing with it.
+
+## Metrics
+
+- WER = (substitutions + deletions + insertions) / reference words, summed over all clips of a test set.
+- CER = the same over Unicode code points of the normalised text, spaces included.
+- A reference that is empty after normalisation is an error, not a skipped clip.
+- `scripts/score.py` prints a first 95% bootstrap interval that resamples clips. Clips of one speaker are not
+  independent, so the analysis step should also resample by speaker.
+
+## Open: English words in mixed speech
+
+Common Voice Odia has no Latin letters. For a mixed Odia-English test set, follow that test set's own convention for
+English words (Latin script or Odia script) and write the rule here once the set is chosen.

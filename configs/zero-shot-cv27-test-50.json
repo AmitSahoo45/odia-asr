@@ -1,0 +1,13 @@
+{
+  "upload_tar": "/content/odia/upload.tar",
+  "work_dir": "/content/odia/data",
+  "out_dir": "/content/odia/out/zero-shot-cv27-test-50",
+  "batch_size": 16,
+  "max_new_tokens": 400,
+  "models": [
+    {"label": "whisper-small-zero-shot", "name": "openai/whisper-small",
+     "generate": {"task": "transcribe", "num_beams": 1}},
+    {"label": "auro-whisper-cli-small-or", "name": "auro/whisper-cli-small-or",
+     "generate": {"use_cache": true, "num_beams": 1}}
+  ]
+}

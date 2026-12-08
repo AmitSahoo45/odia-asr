@@ -1,0 +1,3 @@
+#!/bin/sh
+# fake flock: the scenarios run in parallel, each with its own fake colab, so the job lock is always free
+exit 0

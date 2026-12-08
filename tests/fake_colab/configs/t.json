@@ -1,0 +1,6 @@
+{
+  "upload_tar": "/content/odia/upload.tar",
+  "work_dir": "/content/odia/data",
+  "out_dir": "/content/odia/out/t1-run",
+  "models": []
+}

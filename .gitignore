@@ -1,0 +1,65 @@
+# Data and audio: never commit. The Common Voice terms forbid re-hosting or re-sharing the data.
+/data/
+*.tar.gz
+*.tar
+*.tgz
+*.zip
+*.mp3
+*.wav
+*.flac
+*.ogg
+*.opus
+*.m4a
+*.webm
+# Upload parts made with split (they hold audio): split's default names, and NAME.partNNN
+/x[a-z][a-z]
+*.part[0-9]*
+
+# Safety net by name, wherever these files end up: dataset tables and per-clip outputs
+# (manifest.csv and scores.csv hold reference text and speaker hashes; predictions.csv holds clip names and model output)
+*.tsv
+manifest.csv
+predictions.csv
+scores.csv
+
+# Scratch output of tests/fake_colab/run_all.sh (repo copies, fake machine state, a random 20 MiB tar)
+/tests/fake_colab/work/
+
+# Model weights, checkpoints, run outputs and Colab logs
+/checkpoints/
+/runs/
+/results/
+/outputs/
+/logs/
+*.safetensors
+*.bin
+*.pt
+*.pth
+*.ckpt
+*.onnx
+*.nemo
+*.h5
+*.msgpack
+*.gguf
+.ipynb_checkpoints/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+*.egg-info/
+build/
+dist/
+
+# Secrets
+.env
+*.token
+
+# OS and editor files
+.DS_Store
+Thumbs.db
+desktop.ini
+.idea/

@@ -1,0 +1,5 @@
+# Packages for the Colab machine (colab install -s NAME -r requirements-colab.txt).
+# Colab already ships torch; pip leaves packages that meet these bounds alone.
+transformers>=4.44
+librosa>=0.10
+soundfile>=0.12

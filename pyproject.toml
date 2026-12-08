@@ -1,0 +1,25 @@
+[project]
+name = "odia-asr"
+version = "0.1.0"
+description = "Fine-tune OpenAI Whisper to transcribe spoken Odia, including Odia mixed with English."
+readme = "README.md"
+requires-python = ">=3.11,<3.12"
+# Laptop side only: data preparation and scoring. Model code runs on Colab (requirements-colab.txt).
+dependencies = [
+    "rapidfuzz>=3.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/odia_asr"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

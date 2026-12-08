@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# fake uv for the job-script test: only "uv run python -c CODE CONFIG", read with sed (no Python)
+cfg=${@: -1}
+up=$(sed -n 's/.*"upload_tar": *"\([^"]*\)".*/\1/p' "$cfg")
+[ "$up" = /content/odia/upload.tar ] || { echo "upload_tar must be /content/odia/upload.tar" >&2; exit 1; }
+sed -n 's/.*"out_dir": *"\([^"]*\)".*/\1/p' "$cfg"

@@ -1,0 +1,112 @@
+#!/usr/bin/env bash
+# Fake colab CLI (0.8.1 output formats) for testing scripts/colab_infer_job.sh. State lives in $FAKE_STATE.
+ST=${FAKE_STATE:?}
+mkdir -p "$ST/remote"
+touch "$ST/assign" "$ST/local" "$ST/pending"
+echo "$(date +%H:%M:%S) colab $*" >>"$ST/calls.log"
+mode() { [ -f "$ST/mode.$1" ] && cat "$ST/mode.$1"; }
+once() { [ -f "$ST/once.$1" ] && { rm -f "$ST/once.$1"; return 0; }; return 1; }
+now=$(date +%s)
+if [ -s "$ST/pending" ]; then  # late orphans: "endpoint hardware epoch"
+  awk -v now="$now" '$3 <= now { print $1, $2 }' "$ST/pending" >>"$ST/assign"
+  awk -v now="$now" '$3 > now' "$ST/pending" >"$ST/pending.tmp"; mv "$ST/pending.tmp" "$ST/pending"
+fi
+cmd=$1; shift
+sess=''; gpu=''; file=''; pos=()
+while [ $# -gt 0 ]; do
+  case $1 in
+    -s) sess=$2; shift 2 ;;
+    --gpu) gpu=$2; shift 2 ;;
+    -f) file=$2; shift 2 ;;
+    --timeout|--env) shift 2 ;;
+    *) pos+=("$1"); shift ;;
+  esac
+done
+ep_of() { awk -v n="$1" '$1 == n { print $2 }' "$ST/local"; }
+R="$ST/remote"
+case $cmd in
+  usage)
+    n=$(wc -l <"$ST/assign" | tr -d ' ')
+    echo "Current balance: $(cat "$ST/balance" 2>/dev/null || echo 90.00) compute units"
+    if [ "$n" -gt 0 ]; then echo "Usage rate: $(cat "$ST/rate" 2>/dev/null || echo 1.18)/hr"; else echo "Usage rate: 0.00/hr"; fi
+    echo "Active assignments: $n" ;;
+  sessions)
+    if once sessions_fail; then echo "Error: network down" >&2; exit 1; fi
+    if [ ! -s "$ST/assign" ]; then echo "[colab] No active sessions found on server."; exit 0; fi
+    while read -r ep hw; do
+      name=$(awk -v e="$ep" '$2 == e { print $1 }' "$ST/local"); [ -n "$name" ] || name='?'
+      echo "[$name] $ep | Hardware: $hw | Shape: Standard | Variant: GPU"
+    done <"$ST/assign" ;;
+  new)
+    echo "[colab] Creating session '$sess'..."
+    case $(mode new) in
+      400) echo "[colab] Backend rejected accelerator '$gpu'. You may not have quota or entitlement" >&2; exit 1 ;;
+      orphan) /usr/bin/sleep 2; echo "gpu-orphan-$RANDOM $gpu $((now + 5))" >>"$ST/pending"
+              echo "[colab] Allocation request for $gpu timed out." >&2; exit 1 ;;
+      hang) echo "gpu-hang-$RANDOM $gpu $((now + 3))" >>"$ST/pending"; /usr/bin/sleep 300; exit 1 ;;
+    esac
+    ep="gpu-$(echo "$gpu" | tr 'A-Z' 'a-z')-s-$RANDOM$RANDOM"
+    echo "$ep $gpu" >>"$ST/assign"
+    awk -v n="$sess" '$1 != n' "$ST/local" >"$ST/local.tmp"; mv "$ST/local.tmp" "$ST/local"
+    echo "$sess $ep" >>"$ST/local"
+    echo "[colab] Session READY." ;;
+  exec)
+    [ -n "$(ep_of "$sess")" ] || { echo "[colab] Session '$sess' not found." >&2; exit 1; }
+    case ${file##*/} in
+      ready.py)
+        if once exec_cold; then echo "RuntimeError: Connection was lost." >&2; /usr/bin/sleep 400; exit 1; fi
+        mkdir -p "$R/content/odia/parts"; echo odia-job-ready ;;
+      join.py)
+        n=0; : >"$R/content/odia/upload.tar"
+        for p in "$R"/content/odia/parts/upload.tar.part*; do
+          [ -e "$p" ] || continue; cat "$p" >>"$R/content/odia/upload.tar"; rm "$p"; n=$((n + 1))
+        done
+        echo "parts $n"; echo "sha256 $(sha256sum "$R/content/odia/upload.tar" | cut -d ' ' -f 1)" ;;
+      idle.py)
+        while [ -f "$ST/busy" ]; do /usr/bin/sleep 1; done
+        echo odia-job-idle ;;
+      colab_infer.py)
+        out=$(sed -n 's/.*"out_dir": *"\([^"]*\)".*/\1/p' "$R/content/odia/infer_config.json")
+        mkdir -p "$R$out"
+        job() {
+          echo "00:00:01 config ..." >"$R$out/log.txt"
+          printf 'model,clip,hypothesis,detected_language\nm1,c1,x,\n' >"$R$out/predictions.csv"
+          echo '{"models": []}' >"$R$out/run_info.json"
+          if [ "$(mode exec)" = fail ]; then echo "00:00:02 m2: FAILED" >>"$R$out/log.txt"; return 1; fi
+          echo "00:00:03 all done; outputs in $out" >>"$R$out/log.txt"
+        }
+        case $(mode exec) in
+          lost) touch "$ST/busy"; ( /usr/bin/sleep 8; job; rm -f "$ST/busy" ) >/dev/null 2>&1 &
+                /usr/bin/sleep 2; echo "RuntimeError: Connection was lost." >&2; exit 1 ;;
+          prune) awk -v n="$sess" '$1 != n' "$ST/local" >"$ST/local.tmp"; mv "$ST/local.tmp" "$ST/local"
+                 echo "[colab] Session '$sess' appears to be lost (404/401). Cleaning up." >&2; exit 1 ;;
+          slow) for i in $(seq 1 600); do echo "progress $i"; /usr/bin/sleep 1; done; job ;;
+          fail) job; echo "SystemExit: models failed: m2" >&2; exit 1 ;;
+          *) echo "progress 1"; job ;;
+        esac ;;
+      *) echo "unknown cell" >&2; exit 1 ;;
+    esac ;;
+  upload)
+    [ -n "$(ep_of "$sess")" ] || { echo "[colab] Session '$sess' not found." >&2; exit 1; }
+    if once upload_fail; then echo "[colab] Upload failed: timed out" >&2; exit 1; fi
+    dst="$R/${pos[1]#/}"
+    [ -d "$(dirname "$dst")" ] || { echo "[colab] Upload failed: 500" >&2; exit 1; }
+    cp "${pos[0]}" "$dst" && echo "[colab] Uploaded ${pos[0]} to ${pos[1]}" ;;
+  download)
+    [ -n "$(ep_of "$sess")" ] || { echo "[colab] Session '$sess' not found." >&2; exit 1; }
+    src="$R/${pos[0]#/}"
+    [ -f "$src" ] || { echo "[colab] Download failed: 404" >&2; exit 1; }
+    cp "$src" "${pos[1]}" && echo "[colab] Downloaded ${pos[0]}" ;;
+  stop)
+    if once stop_fail; then echo "[colab] Stopping session '$sess'..."; echo "ColabRequestError: 503" >&2; exit 1; fi
+    ep=$(ep_of "$sess")
+    if [ -z "$ep" ]; then
+      ep=$(awk -v e="$sess" '$1 == e { print $1 }' "$ST/assign")
+      [ -n "$ep" ] || { echo "[colab] Session '$sess' not found." >&2; exit 1; }
+    fi
+    echo "[colab] Stopping session '$sess'..."
+    awk -v e="$ep" '$1 != e' "$ST/assign" >"$ST/assign.tmp"; mv "$ST/assign.tmp" "$ST/assign"
+    awk -v e="$ep" '$2 != e' "$ST/local" >"$ST/local.tmp"; mv "$ST/local.tmp" "$ST/local"
+    echo "[colab] Session terminated." ;;
+  *) echo "fake colab: unknown command $cmd" >&2; exit 2 ;;
+esac
