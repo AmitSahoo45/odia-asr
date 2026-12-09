@@ -13,7 +13,7 @@ output with word error rate (WER) and character error rate (CER).
 | `scripts/` | dataset statistics, test subsets, Colab inference, scoring |
 | `configs/` | inference settings for Colab runs |
 | `tests/` | unit tests, and a fake Colab CLI for testing the Colab job script |
-| `docs/` | notes on the Common Voice data and on text normalisation, lists of Common Voice test clips that published Odia models were scored on, and the project's working notes |
+| `docs/` | notes on the Common Voice data and on text normalisation, and lists of the Common Voice test clips that published Odia models were scored on |
 | `data/` | datasets and subsets (not in git) |
 | `results/` | predictions and scores, one folder per run (not in git) |
 
@@ -65,8 +65,8 @@ This prints the number of clips, hours, speakers and sentences. It also prints h
 official train, dev and test splits share (none in 27.0). [docs/data-cv27.md](docs/data-cv27.md) explains the numbers.
 
 The official train and dev splits each have only one speaker, so a model trained on the train split alone learns one
-voice. The dataset also has no speech that mixes Odia and English, so a test set of mixed speech has to come from
-another dataset.
+voice. There is also no speech that mixes Odia and English: a test set of mixed speech has to come from another
+dataset.
 
 ## Run models on Colab
 
@@ -97,15 +97,15 @@ The arguments, in order:
 
 You can leave off the last three, but only from the end: to set the minutes, also give the GPU and the name.
 
-The script starts the machine and uploads the clips in 16 MiB parts with a checksum. It then runs
-`scripts/colab_infer.py` and downloads the results into `results/<run>/`, where `<run>` comes from the config's
-`out_dir`. Finally it stops the machine. It also stops the machine when a step fails or you press Ctrl+C. If the script
-itself is killed, `colab_infer.py` ends its run 2 minutes after the time limit, and Colab later shuts down the idle
-machine. The exit codes are listed at the top of the script.
+The script starts the machine, uploads the clips in 16 MiB parts with a checksum and runs `scripts/colab_infer.py`.
+It downloads the results into `results/<run>/`, where `<run>` comes from the config's `out_dir`, and then stops the
+machine. It also stops it when a step fails or you press Ctrl+C. If the script itself gets killed, `colab_infer.py`
+ends its run 2 minutes after the time limit, and Colab shuts the idle machine down later. The exit codes are listed at
+the top of the script.
 
-Before it starts the machine, the script checks your balance. The balance must cover 50 units, plus the cost of
-running the GPU for the time limit, plus 30 minutes, plus 1 minute per upload part. For the example above, a 30-minute
-T4 job with one part, that is 51.22 units. To use another floor than 50, set `ODIA_MIN_BALANCE`.
+Before it starts the machine, the script checks your balance. The balance has to cover 50 units plus the GPU's cost
+for the time limit, 30 more minutes and 1 minute per upload part. For the example above (a 30-minute T4 job with one
+part), that comes to 51.22 units. To use a floor other than 50, set `ODIA_MIN_BALANCE`.
 
 The config names each model and its decoding settings: see
 [configs/zero-shot-cv27-test-50.json](configs/zero-shot-cv27-test-50.json). For a new run, copy that config and give
@@ -113,7 +113,7 @@ The config names each model and its decoding settings: see
 overwrite the results of a finished run. Keep `upload_tar` as it is.
 
 Whisper has no Odia language token, so stock Whisper writes Odia speech in the script of another language. None of its
-words then match the Odia text, so its WER is 100% or more. The notes at the top of
+words match the Odia text, and its WER comes out at 100% or more. That is expected. The notes at the top of
 [scripts/colab_infer.py](scripts/colab_infer.py) explain which decoding settings to pass to stock Whisper and which to
 pass to fine-tuned checkpoints.
 
@@ -154,5 +154,5 @@ it holds only error rates and clip counts.
 
 ## License
 
-The code is under the MIT License: see [LICENSE](LICENSE). The license covers this repo's code only. Each dataset and
-model keeps its own license and terms.
+The code is MIT-licensed: see [LICENSE](LICENSE). That covers the code in this repo only; each dataset and model keeps
+its own license and terms.
