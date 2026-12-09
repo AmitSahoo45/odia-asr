@@ -6,6 +6,7 @@ readme = "README.md"
 requires-python = ">=3.11,<3.12"
 # Local side only: data preparation and scoring. Model code runs on Colab (requirements-colab.txt).
 dependencies = [
+    "pyarrow>=15",  # reads the SPRING-INX parquet files (scripts/make_fetch_subset.py)
     "rapidfuzz>=3.0",
     "transformers>=4.40",  # only for Whisper's BasicTextNormalizer (a second WER); PyTorch is not needed
 ]

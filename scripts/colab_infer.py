@@ -18,12 +18,24 @@ The config path comes from --config, else $ODIA_INFER_CONFIG, else /content/odia
   "batch_size": 16,
   "max_new_tokens": 400,                       at most 444: Whisper allows 448 tokens including a 4-token prompt
   "models": [
-    {"label": "whisper-small-zero-shot", "name": "openai/whisper-small",
+    {"label": "whisper-small-zero-shot", "name": "openai/whisper-small", "revision": "COMMIT",
      "generate": {"task": "transcribe", "num_beams": 1}},
     {"label": "auro-whisper-cli-small-or", "name": "auro/whisper-cli-small-or",
+     "generate": {"use_cache": true, "num_beams": 1}},
+    {"label": "indicwhisper-odia", "name": "AI4Bharat odia_models.zip",
+     "zip": {"url": "https://...", "size": BYTES, "files": [["MEMBER", "config.json", CRC32], ...]},
+     "processor": "openai/whisper-medium", "processor_revision": "COMMIT",
+     "generation_config": {"forced_decoder_ids": [[1, 50359], [2, 50363]], "task": null, "language": null},
      "generate": {"use_cache": true, "num_beams": 1}}
   ]
 }
+
+A model comes from the Hugging Face Hub ("name", optional "revision"), or from files in a remote zip ("zip": the zip's
+size, then each file's member name, path in the model folder and CRC-32; "name" only labels it). "processor" loads the
+feature extractor and tokenizer from another repo. "generation_config" sets attributes of the model's generation config
+after loading. If work_dir holds fetch.json after unpacking (scripts/make_fetch_subset.py puts it in upload.tar), the
+clips that clips.csv names are downloaded on the machine first: from a remote zip by HTTP Range requests, or from
+parquet files; sizes, CRC-32s and sha256s in fetch.json must match, or the run stops.
 
 "generate" holds extra arguments for model.generate. Always set num_beams, so that every model decodes the same way.
 Pass "task" or "language" only to stock Whisper: transformers applies a checkpoint's own forced_decoder_ids only when
@@ -37,7 +49,9 @@ Writes, in out_dir: predictions.csv (model, clip, hypothesis, detected_language)
 run_info.json (config path, versions, GPU, timings, generation settings, errors); log.txt (progress). Exits with an
 error if any model failed, after writing what the other models produced. Uses only packages Colab ships with.
 detected_language comes from the "language" argument, else the checkpoint's forced language token, else a language
-token the model generated itself, else Whisper's language detection (run outside the timed part), else stays empty.
+token the model generated itself, else Whisper's language detection (run outside the timed part), else stays empty. It
+stays empty, with no detection, when the forced prompt has a task token where the language token goes: such a model
+was trained without one.
 transformers 4.48 and later strip the prompt tokens from generate's output, so the token is rarely in the output.
 
 colab exec sends this file's text as one notebook cell and puts "import os" and one line per --env value in front of it.
@@ -48,20 +62,30 @@ tests/test_cv_and_scripts.py checks all three.
 
 import argparse
 import csv
+import hashlib
+import http.client
+import io
 import json
 import os
 import platform
 import re
+import shutil
 import tarfile
 import threading
 import time
 import traceback
+import urllib.error
+import urllib.request
+import zipfile
 from pathlib import Path
 
 DEFAULT_CONFIG = "/content/odia/infer_config.json"
 LANG_TOKEN = re.compile(r"<\|([a-z]{2,3})\|>")
 CONTROL_TOKEN = re.compile(r"<\|[^|<>\s]*\|>")
 SAMPLE_RATE = 16000
+HTTP_TRIES = 4
+RETRY_WAIT_S = 5.0  # wait before the second try; it doubles each time
+READ_AHEAD = 32 << 20  # a Range request fetches at least this many bytes, so zip members stored together share requests
 
 
 def strip_control_tokens(text: str) -> tuple[str, int]:
@@ -69,6 +93,182 @@ def strip_control_tokens(text: str) -> tuple[str, int]:
     tokenizer does not mark them as special. Returns the text and the number of tokens removed."""
     clean, n = CONTROL_TOKEN.subn(" ", text)
     return (" ".join(clean.split()) if n else clean.strip()), n
+
+
+def http_get(url: str, first: int | None = None, last: int | None = None):
+    """Opens a GET request for url, or for its bytes first..last (both included)."""
+    headers = {"User-Agent": "odia-asr-colab-infer"}
+    if first is not None:
+        headers["Range"] = f"bytes={first}-{last}"
+    return urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=120)
+
+
+def retried(fn):
+    """fn(), tried up to HTTP_TRIES times while the network or the server fails; an HTTP 4xx answer is final."""
+    for attempt in range(1, HTTP_TRIES + 1):
+        try:
+            return fn()
+        except urllib.error.HTTPError as e:
+            if e.code < 500 or attempt == HTTP_TRIES:
+                raise
+        except (OSError, http.client.HTTPException):
+            if attempt == HTTP_TRIES:
+                raise
+        time.sleep(RETRY_WAIT_S * 2 ** (attempt - 1))
+
+
+def download(url: str, dest: Path, size: int, sha256: str) -> None:
+    """Downloads url to dest; stops unless the size and the sha256 are the expected ones."""
+    def get() -> str:
+        digest, n = hashlib.sha256(), 0
+        with http_get(url) as r, open(dest, "wb") as out:
+            while chunk := r.read(1 << 20):
+                out.write(chunk)
+                digest.update(chunk)
+                n += len(chunk)
+        if n != size:
+            raise OSError(f"{url}: got {n} bytes, not {size}")  # cut short: try again
+        return digest.hexdigest()
+
+    got = retried(get)
+    if got != sha256:
+        raise SystemExit(f"{url} has sha256 {got}, not {sha256}: the file changed on the server")
+
+
+class HttpRangeFile(io.RawIOBase):
+    """A remote file, read with HTTP Range requests and seekable, so that zipfile can take a few members out of a large
+    zip. A read outside the cached block fetches READ_AHEAD bytes (or more, if asked) from there on."""
+
+    def __init__(self, url: str, read_ahead: int = READ_AHEAD):
+        super().__init__()
+        self.url, self.read_ahead, self.requests = url, read_ahead, 0
+        self.block, self.size = self.fetch(0, 0)
+        self.pos = self.block_start = 0
+
+    def fetch(self, first: int, last: int) -> tuple[bytes, int]:
+        """Bytes first..last and the size of the whole file."""
+        def get():
+            with http_get(self.url, first, last) as r:
+                cr = r.headers.get("Content-Range", "")
+                m = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)", cr.strip())
+                if r.status != 206 or not m or int(m.group(1)) != first:  # never read a whole file by mistake
+                    raise ValueError(f"{self.url} does not answer Range requests (HTTP {r.status}, Content-Range {cr!r})")
+                data = r.read()
+            if len(data) != int(m.group(2)) - first + 1:
+                raise OSError(f"{self.url}: got {len(data)} bytes for {first}-{m.group(2)}")  # cut short: try again
+            return data, int(m.group(3))
+
+        self.requests += 1
+        return retried(get)
+
+    def readable(self) -> bool:
+        return True
+
+    def seekable(self) -> bool:
+        return True
+
+    def tell(self) -> int:
+        return self.pos
+
+    def seek(self, offset: int, whence: int = io.SEEK_SET) -> int:
+        pos = {io.SEEK_SET: 0, io.SEEK_CUR: self.pos, io.SEEK_END: self.size}[whence] + offset
+        if pos < 0:
+            raise ValueError(f"negative seek position {pos}")
+        self.pos = pos
+        return pos
+
+    def readinto(self, buffer) -> int:
+        n = min(len(buffer), self.size - self.pos)
+        if n <= 0:
+            return 0
+        if self.pos < self.block_start or self.pos + n > self.block_start + len(self.block):
+            self.block, _ = self.fetch(self.pos, min(self.size, self.pos + max(n, self.read_ahead)) - 1)
+            self.block_start = self.pos
+        i = self.pos - self.block_start
+        buffer[:n] = self.block[i:i + n]
+        self.pos += n
+        return n
+
+
+def fetch_zip_files(spec: dict, dest: str | Path, log) -> dict:
+    """Copies files out of a remote zip into dest. spec: {"url", "size", "files": [[member, path in dest, CRC-32], ...]}.
+    Stops if the zip's size or a member's CRC-32 is not the one in spec: the archive changed on the server. zipfile
+    checks each file's data against its CRC-32 too. Returns what run_info.json records."""
+    t0 = time.time()
+    raw = HttpRangeFile(spec["url"])
+    if raw.size != spec["size"]:
+        raise SystemExit(f"{spec['url']} is {raw.size} bytes, not {spec['size']}: it changed on the server")
+    with zipfile.ZipFile(raw) as zf:
+        infos = {i.filename: i for i in zf.infolist()}
+        missing = [f[0] for f in spec["files"] if f[0] not in infos]
+        if missing:
+            raise SystemExit(f"{spec['url']} lacks {len(missing)} of the files, e.g. {missing[:3]}")
+        files = sorted(spec["files"], key=lambda f: infos[f[0]].header_offset)  # one pass through the archive
+        for n, (member, path, crc) in enumerate(files, start=1):
+            info = infos[member]
+            if info.CRC != crc:
+                raise SystemExit(f"{member} in {spec['url']} has CRC-32 {info.CRC}, not {crc}: it changed on the server")
+            if Path(path).is_absolute() or ".." in Path(path).parts:
+                raise SystemExit(f"{path}: a path in the zip spec must stay inside {dest}")
+            target = Path(dest) / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with zf.open(info) as src, open(target, "wb") as out:
+                shutil.copyfileobj(src, out, 1 << 20)
+            if n % 500 == 0 or info.file_size > 1e8:
+                log(f"fetched {n}/{len(files)} files from {spec['url']} ({info.file_size / 1e6:.0f} MB: {member})")
+    return {"url": spec["url"], "files": len(files), "requests": raw.requests, "seconds": round(time.time() - t0, 1)}
+
+
+def fetch_parquet_clips(spec: dict, dest: Path, wanted: set, log) -> dict:
+    """Downloads parquet files and writes the audio of each row whose id + suffix is a wanted clip to dest/<clip>.
+    spec: {"files": [{"url", "size", "sha256"}, ...], "id_column", "audio_column" (struct with "bytes"), "suffix"}."""
+    import pyarrow.parquet as pq
+
+    t0 = time.time()
+    folder = dest.parent / "parquet"
+    folder.mkdir(parents=True, exist_ok=True)
+    written = set()
+    for n, f in enumerate(spec["files"], start=1):
+        path = folder / f"{n:03d}.parquet"
+        download(f["url"], path, f["size"], f["sha256"])
+        log(f"downloaded {f['url']} ({f['size'] / 1e6:.0f} MB, sha256 checked)")
+        columns = [spec["id_column"], spec["audio_column"]]
+        for batch in pq.ParquetFile(path).iter_batches(columns=columns, batch_size=100):
+            ids = batch.column(spec["id_column"]).to_pylist()
+            audio = batch.column(spec["audio_column"]).field("bytes").to_pylist()
+            for uid, data in zip(ids, audio, strict=True):
+                clip = uid + spec["suffix"]
+                if clip not in wanted:
+                    continue
+                if clip in written:
+                    raise SystemExit(f"{clip} is in the parquet files twice")
+                (dest / clip).write_bytes(data)
+                written.add(clip)
+    return {"files": len(spec["files"]), "seconds": round(time.time() - t0, 1)}
+
+
+def fetch_clips(work_dir: Path, clips: list[dict], log) -> dict | None:
+    """If work_dir holds fetch.json, downloads the clips that clips.csv names into work_dir/clips/ on this machine.
+    Returns what run_info.json records, or None without fetch.json."""
+    path = work_dir / "fetch.json"
+    if not path.exists():
+        return None
+    spec = json.loads(path.read_text(encoding="utf-8"))
+    dest = work_dir / "clips"
+    dest.mkdir(parents=True, exist_ok=True)
+    wanted = {r["clip"] for r in clips}
+    log(f"fetching {len(wanted)} clips on the machine ({spec['kind']})")
+    if spec["kind"] == "zip":
+        info = fetch_zip_files(spec, dest, log)
+    elif spec["kind"] == "parquet":
+        info = fetch_parquet_clips(spec, dest, wanted, log)
+    else:
+        raise SystemExit(f"fetch.json: unknown kind {spec['kind']!r}")
+    missing = sorted(c for c in wanted if not (dest / c).is_file())
+    if missing:
+        raise SystemExit(f"{len(missing)} clips of clips.csv were not fetched, e.g. {missing[:3]}")
+    log(f"fetched {len(wanted)} clips in {info['seconds']} s")
+    return {"kind": spec["kind"], **info}
 
 
 def config_path() -> str:
@@ -94,14 +294,18 @@ def lang_code(token: str) -> str:
     return m.group(1) if m else token
 
 
-def forced_language(model, processor, gen: dict) -> str:
-    """The language token a checkpoint forces through forced_decoder_ids, if transformers will use it."""
-    if "task" in gen or "language" in gen:
-        return ""
-    for pair in getattr(model.generation_config, "forced_decoder_ids", None) or []:
+def forced_language(model, processor, gen: dict) -> str | None:
+    """What forced_decoder_ids put in the prompt's language slot, if transformers will use them (only when neither task
+    nor language is set): a language code such as "bn", "" for a task token there (a model trained without a language
+    token), or None when nothing is forced there."""
+    gc = model.generation_config
+    if "task" in gen or "language" in gen or getattr(gc, "task", None) or getattr(gc, "language", None):
+        return None
+    for pair in getattr(gc, "forced_decoder_ids", None) or []:
         if pair[0] == 1 and pair[1] is not None:
-            return lang_code(processor.tokenizer.convert_ids_to_tokens(int(pair[1])))
-    return ""
+            m = LANG_TOKEN.fullmatch(processor.tokenizer.convert_ids_to_tokens(int(pair[1])))
+            return m.group(1) if m else ""
+    return None
 
 
 def detect_languages(model, processor, features) -> list[str]:
@@ -188,6 +392,9 @@ def transcribe() -> None:
         log(f"unpacked {cfg['upload_tar']} into {work_dir}")
     with open(work_dir / "clips.csv", encoding="utf-8", newline="") as f:
         clips = sorted(csv.DictReader(f), key=lambda r: float(r["duration_s"]))
+    fetched = fetch_clips(work_dir, clips, log)
+    if fetched:
+        info["fetch"] = fetched
 
     started = time.time()
     audio = {}
@@ -212,8 +419,17 @@ def transcribe() -> None:
         try:
             log(f"{label}: loading {spec['name']}")
             t0 = time.time()
-            processor = WhisperProcessor.from_pretrained(spec["name"])
-            model = WhisperForConditionalGeneration.from_pretrained(spec["name"])
+            source = spec["name"]
+            if "zip" in spec:  # a checkpoint that is not on the Hugging Face Hub
+                source = str(work_dir / "models" / label)
+                record["fetch"] = fetch_zip_files(spec["zip"], source, log)
+            if "processor" in spec:
+                processor = WhisperProcessor.from_pretrained(spec["processor"], revision=spec.get("processor_revision"))
+            else:
+                processor = WhisperProcessor.from_pretrained(source, revision=spec.get("revision"))
+            model = WhisperForConditionalGeneration.from_pretrained(source, revision=spec.get("revision"))
+            for key, value in spec.get("generation_config", {}).items():
+                setattr(model.generation_config, key, value)
             if device == "cuda":
                 model = model.half()
             model = model.to(device).eval()
@@ -221,7 +437,7 @@ def transcribe() -> None:
             record["generation_config"] = generation_settings(model)
             log(f"{label}: loaded in {record['load_s']} s")
 
-            fixed = gen.get("language") or forced_language(model, processor, gen)
+            fixed = gen["language"] if gen.get("language") else forced_language(model, processor, gen)
             if device == "cuda":
                 torch.cuda.reset_peak_memory_stats()
             rows, infer_s, removed = [], 0.0, 0
@@ -235,7 +451,7 @@ def transcribe() -> None:
                     ids = model.generate(input_features=features, **gen)
                 infer_s += time.time() - tb
                 texts = processor.batch_decode(ids, skip_special_tokens=True)
-                if fixed:
+                if fixed is not None:
                     langs = [fixed] * len(batch)
                 else:
                     langs = [m.group(1) if (m := LANG_TOKEN.search(full)) else ""
