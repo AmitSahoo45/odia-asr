@@ -2,17 +2,18 @@
 
 The goal is to fine-tune OpenAI's Whisper to transcribe spoken Odia, including Odia mixed with English.
 
-This repo holds the code to prepare Common Voice data and run Whisper models on a Google Colab GPU. It scores the
-output with word error rate (WER) and character error rate (CER).
+This repo holds the code to build Odia test sets from Common Voice, Kathbath and SPRING-INX, and to run Whisper models
+on those test sets with a Google Colab GPU. It scores the output with word error rate (WER) and character error rate
+(CER).
 
 ## What's in the repo
 
 | Path | What it holds |
 |---|---|
 | `src/odia_asr/` | Common Voice reading, text normalisation, WER and CER scoring |
-| `scripts/` | dataset statistics, test subsets, Colab inference, scoring |
-| `configs/` | inference settings for Colab runs |
-| `tests/` | unit tests, and a fake Colab CLI for testing the Colab job script |
+| `scripts/` | dataset statistics, test sets, Colab inference, scoring |
+| `configs/` | models and decoding settings for Colab runs |
+| `tests/` | unit tests (the download code runs against a local web server), and a fake Colab CLI for testing the Colab job script |
 | `docs/` | notes on the Common Voice data and on text normalisation, and lists of the Common Voice test clips that published Odia models were scored on |
 | `data/` | datasets and subsets (not in git) |
 | `results/` | predictions and scores, one folder per run (not in git) |
@@ -54,6 +55,8 @@ printf '[backend]\ndefault-keyring=keyrings.alt.file.PlaintextKeyring\n' > ~/.co
 
 ## Get the data
 
+### Common Voice
+
 Download [Common Voice Scripted Speech 27.0 - Odia](https://mozilladatacollective.com/datasets/cmu5vy69c00benq0770uh6trx)
 from the Mozilla Data Collective and extract it into `data/`. Then check it:
 
@@ -68,6 +71,32 @@ The official train and dev splits each have only one speaker, so a model trained
 voice. There is also no speech that mixes Odia and English: a test set of mixed speech has to come from another
 dataset.
 
+### Kathbath and SPRING-INX
+
+The audio of these two test sets never goes through your upload: the Colab machine downloads it from the publisher
+during the job. First build each test set on your computer:
+
+```bash
+uv run python scripts/make_fetch_subset.py kathbath --name kathbath-odia-test
+uv run python scripts/make_fetch_subset.py spring --name spring-inx-odia-test
+```
+
+Each command writes two files to `data/subsets/<name>/`. `manifest.csv` holds the reference text for scoring.
+`upload.tar` is the file the job uploads to Colab. Here it holds no audio, only the clip names, where to fetch them,
+and each file's size and checksum. The Colab machine stops the job if a file it fetches doesn't match. For SPRING-INX
+the sizes and checksums are pinned in `scripts/make_fetch_subset.py`; for Kathbath the command reads them from the zip
+when you run it. For Common Voice, `scripts/make_subset.py` writes the same two files, with the audio inside
+`upload.tar` (see [Run models on Colab](#run-models-on-colab)).
+
+- Kathbath: the Odia test-unknown split from AI4Bharat, so called because its 16 speakers are not in Kathbath's
+  training split. It has 1,862 clips (3.1 h) of read news text. The clips come from the `kathbath.zip` of AI4Bharat's
+  [Vistaar](https://github.com/AI4Bharat/vistaar) benchmark, and the scripts read only the parts of the zip they need,
+  with HTTP range requests.
+- SPRING-INX Odia R1, from SPRING Lab, IIT Madras: the test split of the lab's Hugging Face copy, pinned to one
+  revision. It has 2,476 clips (4.4 h) of mock conversations and monologues, and more than half of them mix Odia with
+  English. The transcripts sit in the same parquet files as the audio, so the command first downloads the two test
+  parquet files (487 MB, audio included) into `data/spring-inx-odia-r1/`.
+
 ## Run models on Colab
 
 Pick a subset of clips and pack it for upload:
@@ -78,7 +107,8 @@ uv run python scripts/make_subset.py --cv-dir data/cv-corpus-27.0-2026-09-11/or 
 ```
 
 The same arguments always pick the same clips. The script writes two files to `data/subsets/cv27-test-50/`:
-`manifest.csv` holds the reference text for scoring, and `upload.tar` holds the audio.
+`manifest.csv` holds the reference text for scoring, and `upload.tar` holds the audio. The baseline results below use
+the whole test split: `--n 479 --name cv27-test`.
 
 Then run the models that a config lists:
 
@@ -97,9 +127,10 @@ The arguments, in order:
 
 You can leave off the last three, but only from the end: to set the minutes, also give the GPU and the name.
 
-The script starts the machine, uploads the clips in 16 MiB parts with a checksum and runs `scripts/colab_infer.py`.
-It downloads the results into `results/<run>/`, where `<run>` comes from the config's `out_dir`, and then stops the
-machine. It also stops it when a step fails or you press Ctrl+C. If the script itself gets killed, `colab_infer.py`
+The script starts the machine, uploads `upload.tar` in 16 MiB parts with a checksum and runs `scripts/colab_infer.py`,
+which for Kathbath and SPRING-INX first downloads the clips. The job script then downloads the results into
+`results/<run>/`, where `<run>` comes from the config's `out_dir`, and stops the machine. It also stops it when a step
+fails or you press Ctrl+C. If the script itself gets killed, `colab_infer.py`
 ends its run 2 minutes after the time limit, and Colab shuts the idle machine down later. The exit codes are listed at
 the top of the script.
 
@@ -139,23 +170,82 @@ Odia numbers come from those scripts. So `scripts/score.py` also reports a secon
 for comparing with such numbers. Before you compare with a published number, check which normaliser the authors used
 and which clips they scored.
 
-## First results
+## Baseline results
 
-Two models on 50 clips of the Common Voice 27.0 Odia test split
-([configs/zero-shot-cv27-test-50.json](configs/zero-shot-cv27-test-50.json)), with 95% intervals:
+Three existing models on the three test sets. Every model decodes greedily (one beam), 32 clips at a time, on a Colab
+T4 with transformers 5.24.1; each run's `run_info.json` records the Python, torch and transformers versions. The configs
+are [configs/baselines-cv27-test.json](configs/baselines-cv27-test.json),
+[configs/baselines-kathbath-odia-test.json](configs/baselines-kathbath-odia-test.json) and
+[configs/baselines-spring-inx-odia-test.json](configs/baselines-spring-inx-odia-test.json). They pin every model:
+Hub revisions for what comes from the Hugging Face Hub, and the zip's size and each file's CRC-32 for IndicWhisper
+Odia. To run and score one, here Kathbath:
 
-| Model | WER % | CER % | WER % after Whisper's `BasicTextNormalizer` |
-|---|---|---|---|
-| openai/whisper-small, not fine-tuned | 161.7 (124.3-204.4) | 177.9 (141.1-217.8) | 143.5 |
-| auro/whisper-cli-small-or | 57.8 (50.5-65.5) | 13.9 (11.6-16.4) | 22.4 |
+```bash
+bash scripts/colab_infer_job.sh kathbath-odia-test configs/baselines-kathbath-odia-test.json T4 odia-base-kb 120
+uv run python scripts/score.py --manifest data/subsets/kathbath-odia-test/manifest.csv \
+    --predictions results/baselines-kathbath-odia-test/predictions.csv \
+    --out results/baselines-kathbath-odia-test
+```
 
-WER and CER use this repo's normaliser and are the main numbers. The last column is only for comparison with published
-numbers measured the same way.
+`summary.md` names the models by their labels in the config: `indicwhisper-odia`, `auro-whisper-cli-small-or` and
+`whisper-small-zero-shot`.
 
-The model card of auro/whisper-cli-small-or reports 27.0% WER. That number was measured on the Common Voice 11 test
-split after `BasicTextNormalizer` (its `run.sh` passes `--do_normalize_eval`), so it is not comparable with the 57.8%
-above. auro also picked its checkpoint on that test split, and at least 18 of these 50 clips are in it (see
-[docs/lists/](docs/lists/)), so its scores here are probably optimistic.
+The models:
+
+- [openai/whisper-small](https://huggingface.co/openai/whisper-small), not fine-tuned. Whisper has no Odia, so it
+  detects another language, most often Bengali, Nepali or Hindi, and writes in a non-Odia script, mostly Devanagari.
+- [auro/whisper-cli-small-or](https://huggingface.co/auro/whisper-cli-small-or): Whisper-small fine-tuned on the
+  Common Voice 11.0 Odia train and dev splits.
+- IndicWhisper Odia, from AI4Bharat's Vistaar project: Whisper-medium fine-tuned on about 819 hours of Odia. AI4Bharat
+  publishes it as a zip file, not on the Hugging Face Hub, so the Colab machine takes the three files it needs from
+  `odia_models.zip`; the tokenizer and feature extractor come from openai/whisper-medium. Its shipped generation config
+  sets no language token, and transformers then detects a language and inserts its token. This repo's configs force
+  the prompt `<|startoftranscript|><|transcribe|><|notimestamps|>` instead.
+
+| Test set | Model | WER % (95% interval) | CER % (95% interval) | WER % after Whisper's `BasicTextNormalizer` |
+|---|---|---|---|---|
+| Common Voice 27.0 test | IndicWhisper Odia | 35.6 (33.4-37.8) | 8.0 (7.3-8.8) | 13.2 |
+| Common Voice 27.0 test | auro/whisper-cli-small-or | 59.8 (57.2-62.4) | 15.6 (14.6-16.7) | 26.4 |
+| Common Voice 27.0 test | openai/whisper-small, not fine-tuned | 174.2 (153.6-199.2) | 186.5 (171.0-203.3) | 184.1 |
+| Kathbath test-unknown | IndicWhisper Odia | 24.6 (23.8-25.4) | 6.9 (6.6-7.3) | 10.3 |
+| Kathbath test-unknown | auro/whisper-cli-small-or | 80.2 (79.3-81.0) | 27.9 (27.4-28.5) | 43.4 |
+| Kathbath test-unknown | openai/whisper-small, not fine-tuned | 186.9 (176.9-196.7) | 179.6 (174.1-184.8) | 190.1 |
+| SPRING-INX test | IndicWhisper Odia | 74.5 (73.4-75.5) | 46.9 (45.9-48.0) | 60.7 |
+| SPRING-INX test | auro/whisper-cli-small-or | 97.8 (97.2-98.4) | 73.6 (72.3-75.0) | 84.1 |
+| SPRING-INX test | openai/whisper-small, not fine-tuned | 216.4 (205.4-227.8) | 192.6 (185.4-199.9) | 217.6 |
+
+WER and CER use this repo's normaliser and are the main numbers. The intervals are the bootstrap intervals described
+under [Score](#score): they resample clips, not speakers. The last column is only for comparing with published numbers
+that were measured after `BasicTextNormalizer`. The three runs took 114 minutes of T4 time and about 2.4 Colab compute
+units.
+
+### Published numbers
+
+The model card of auro/whisper-cli-small-or reports 27.0% WER on the Common Voice 11.0 test split. That number was
+measured after `BasicTextNormalizer` (its `run.sh` passes `--do_normalize_eval`), so it is not comparable with our
+59.8%. [docs/lists/](docs/lists/) holds the 203 clips of Vistaar's copy of that split (Mozilla counts 220), and 198 of
+them are in the 27.0 test split. On those 198 clips we measure 26.2% after `BasicTextNormalizer`, close to the model
+card, and 59.3% with our normaliser. The model's checkpoint was picked on the 11.0 test split, yet its WER on the other
+281 clips (60.2%) is about the same. Up to 17 of those 281 may be 11.0 test clips missing from the list, and the
+model's training clips may be in the 27.0 test split too. Neither can be checked without a copy of Common Voice 11.0.
+
+The Vistaar paper ([arXiv:2305.15386](https://arxiv.org/abs/2305.15386), Table 4) reports 24.7% WER for IndicWhisper
+Odia on the same Kathbath clips. We measure 24.6%. The paper also reports 35.2% on its Common Voice benchmark, 113
+clips of the 11.0 test split. 111 of them are in the 27.0 test split, and on those we measure 32.7%. Vistaar's
+[evaluation script](https://github.com/AI4Bharat/vistaar/blob/master/evaluation.py) prepares the text a little
+differently from ours. For example, it deletes hyphens, which joins hyphenated words, while our normaliser splits them.
+
+IndicWhisper Odia's training data includes Kathbath's training split (99 h, other speakers, recorded the same way) and
+2 h of Common Voice. So it has seen recordings like those in two of the three test sets, and some of its Common Voice
+training clips may be in the 27.0 test split. None of the three models was trained on SPRING-INX.
+
+### Why SPRING-INX is hard
+
+SPRING-INX holds mock conversations and monologues, and in 56% of its test clips the transcribers wrote English words
+in Latin script. Those words make up 11% of all reference words. The two fine-tuned models nearly always write them in
+Odia script, so each one counts as an error. That explains only part of the gap to the other two test sets: on the
+1,089 clips with no Latin-script word, IndicWhisper Odia still has 72.5% WER and 40.7% CER. auro/whisper-cli-small-or
+returns no words at all for 644 of the 2,476 clips (26%), so every reference word of those clips counts as a deletion.
 
 ## Tests
 
@@ -171,6 +261,11 @@ of git. Do not upload Common Voice audio, transcripts or speaker IDs anywhere pu
 includes `manifest.csv` and `scores.csv`, which hold each clip's reference text and hashed speaker ID. It also
 includes `predictions.csv`, which holds each model's transcript of each clip. To share your scores, use `summary.md`:
 it holds only error rates and clip counts.
+
+The scripts download Kathbath and SPRING-INX from their publishers, and this repo holds none of their audio or text
+either. Check each dataset's license with its publisher before you reuse the data.
+[Kathbath's Hugging Face card](https://huggingface.co/datasets/ai4bharat/Kathbath) gives CC0 in its text and CC BY 4.0
+in its license tag, and the SPRING-INX copy on Hugging Face states no license. Credit the publisher either way.
 
 ## License
 

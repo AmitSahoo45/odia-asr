@@ -76,8 +76,10 @@ AI4Bharat's open Vistaar archives):
 - The Vistaar Common Voice Odia benchmark is 113 of those clips (`vistaar-cv-or-benchmark-clips.txt`): 111 are in the
   27.0 test split, 2 in `validated.tsv` only. IndicWhisper's published 35.2% WER is on these clips with Vistaar's own text:
   punctuation removed and hyphenated words joined.
-- auro/whisper-cli-small-or chose its checkpoint on the 11.0 test split, so its score on the 27.0 test split is
-  optimistic. It trained on the 11.0 train and dev splits, which may also have clips in the 27.0 test split; without an
+- auro/whisper-cli-small-or chose its checkpoint on the 11.0 test split, so its score on the 27.0 test split may be
+  optimistic. In the baseline run (README, "Baseline results") its WER was about the same on the 198 listed clips
+  (59.3%) as on the other 281 (60.2%), but 17 of the split's 220 clips are not in the list, and some of the 281 may be
+  among them. It trained on the 11.0 train and dev splits, which may also have clips in the 27.0 test split; without an
   11.0 copy this cannot be checked.
 
 ## Reading the files

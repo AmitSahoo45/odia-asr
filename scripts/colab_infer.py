@@ -41,9 +41,10 @@ parquet files; sizes, CRC-32s and sha256s in fetch.json must match, or the run s
 Pass "task" or "language" only to stock Whisper: transformers applies a checkpoint's own forced_decoder_ids only when
 neither is passed, and passing one that its generation config has no map for raises ValueError. Some checkpoints turn
 the decoding cache off in their config (auro/whisper-cli-small-or does): pass "use_cache": true for those. Whisper has
-no Odia language token ("or", "odia" and "oriya" raise ValueError), and forcing a related language such as "hi" or "bn"
-forces that script. So zero-shot Whisper writes Odia speech in another language's script: its WER is at least 100% by
-construction and its CER is close to 100%.
+no Odia language token ("or", "odia" and "oriya" raise ValueError), and a related language such as "hi" or "bn" in the
+prompt still gives another script (the baselines got mostly Devanagari, even after a detected "bn"). So zero-shot Whisper
+writes Odia speech in a non-Odia script: no word matches, so its WER is at least 100%, and its long, repetitive outputs
+can push its CER well past 100%.
 
 Writes, in out_dir: predictions.csv (model, clip, hypothesis, detected_language), rows added after each model;
 run_info.json (config path, versions, GPU, timings, generation settings, errors); log.txt (progress). Exits with an
