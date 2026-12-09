@@ -199,6 +199,16 @@ def test_colab_infer_ends_itself_after_odia_max_seconds(limit, body, code):
     assert result.returncode == code
 
 
+def test_colab_infer_strips_control_tokens_the_tokenizer_keeps():
+    # auro/whisper-cli-small-or's tokenizer does not mark <|notimestamps|> as special, so skip_special_tokens kept it
+    # at the start of every hypothesis, and scoring counted it as an extra word.
+    strip = runpy.run_path(str(SCRIPTS / "colab_infer.py"))["strip_control_tokens"]
+    assert strip("<|notimestamps|>ଆଜି ଭଲ ।") == ("ଆଜି ଭଲ ।", 1)
+    assert strip("<|or|><|transcribe|>ଆଜି<|notimestamps|>ଭଲ") == ("ଆଜି ଭଲ", 3)
+    assert strip(" ଆଜି  ଭଲ ") == ("ଆଜି  ଭଲ", 0)
+    assert strip("a < b | c > d <||>") == ("a < b | c > d", 1)
+
+
 def test_every_colab_config_has_a_run_folder_unique_labels_and_num_beams():
     # colab_infer_job.sh downloads from out_dir into results/<run>/, score.py matches models by label, and every model
     # must decode the same way, so each config pins num_beams.

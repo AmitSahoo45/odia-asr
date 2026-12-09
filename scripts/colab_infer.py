@@ -60,7 +60,15 @@ from pathlib import Path
 
 DEFAULT_CONFIG = "/content/odia/infer_config.json"
 LANG_TOKEN = re.compile(r"<\|([a-z]{2,3})\|>")
+CONTROL_TOKEN = re.compile(r"<\|[^|<>\s]*\|>")
 SAMPLE_RATE = 16000
+
+
+def strip_control_tokens(text: str) -> tuple[str, int]:
+    """Removes Whisper control tokens such as <|notimestamps|> that skip_special_tokens kept because the model's
+    tokenizer does not mark them as special. Returns the text and the number of tokens removed."""
+    clean, n = CONTROL_TOKEN.subn(" ", text)
+    return (" ".join(clean.split()) if n else clean.strip()), n
 
 
 def config_path() -> str:
@@ -216,7 +224,7 @@ def transcribe() -> None:
             fixed = gen.get("language") or forced_language(model, processor, gen)
             if device == "cuda":
                 torch.cuda.reset_peak_memory_stats()
-            rows, infer_s = [], 0.0
+            rows, infer_s, removed = [], 0.0, 0
             for i in range(0, len(clips), batch_size):
                 batch = clips[i:i + batch_size]
                 tb = time.time()
@@ -235,8 +243,13 @@ def transcribe() -> None:
                     if not all(langs):
                         langs = detect_languages(model, processor, features)
                 for r, text, lang in zip(batch, texts, langs, strict=True):
-                    rows.append([label, r["clip"], text.strip(), lang])
+                    text, n = strip_control_tokens(text)
+                    removed += n
+                    rows.append([label, r["clip"], text, lang])
                 log(f"{label}: {min(i + batch_size, len(clips))}/{len(clips)} clips")
+            record["control_tokens_removed"] = removed
+            if removed:
+                log(f"{label}: removed {removed} Whisper control tokens (such as <|notimestamps|>) from the text")
             record["infer_s"] = round(infer_s, 1)
             record["real_time_factor"] = round(infer_s / audio_s, 4)
             if device == "cuda":
