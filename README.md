@@ -133,9 +133,29 @@ duplicate prediction.
 
 Every reference and prediction goes through the same normalisation first: see
 [docs/normalization.md](docs/normalization.md). It keeps Odia vowel signs and the other combining marks. Whisper's
-`BasicTextNormalizer` turns those marks into spaces and splits Odia words apart, so you cannot compare error rates
-measured with it to the ones from `scripts/score.py`. Before you compare with a published number, check which
-normaliser the authors used.
+`BasicTextNormalizer` turns those marks into spaces and splits Odia words apart, so error rates measured with it are not
+comparable with ours. The Whisper fine-tuning scripts apply it when run with `--do_normalize_eval`, and some published
+Odia numbers come from those scripts. So `scripts/score.py` also reports a second WER, after `BasicTextNormalizer`, only
+for comparing with such numbers. Before you compare with a published number, check which normaliser the authors used
+and which clips they scored.
+
+## First results
+
+Two models on 50 clips of the Common Voice 27.0 Odia test split
+([configs/zero-shot-cv27-test-50.json](configs/zero-shot-cv27-test-50.json)), with 95% intervals:
+
+| Model | WER % | CER % | WER % after Whisper's `BasicTextNormalizer` |
+|---|---|---|---|
+| openai/whisper-small, not fine-tuned | 161.7 (124.3-204.4) | 177.9 (141.1-217.8) | 143.5 |
+| auro/whisper-cli-small-or | 57.8 (50.5-65.5) | 13.9 (11.6-16.4) | 22.4 |
+
+WER and CER use this repo's normaliser and are the main numbers. The last column is only for comparison with published
+numbers measured the same way.
+
+The model card of auro/whisper-cli-small-or reports 27.0% WER. That number was measured on the Common Voice 11 test
+split after `BasicTextNormalizer` (its `run.sh` passes `--do_normalize_eval`), so it is not comparable with the 57.8%
+above. auro also picked its checkpoint on that test split, and at least 18 of these 50 clips are in it (see
+[docs/lists/](docs/lists/)), so its scores here are probably optimistic.
 
 ## Tests
 

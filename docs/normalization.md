@@ -18,6 +18,8 @@ WER and CER are computed. Change the code and this page together.
 Odia vowel signs, virama, nukta, candrabindu, anusvara and visarga are combining marks (M*) and are kept. This matters:
 Whisper's `BasicTextNormalizer` turns every combining mark into a space, which splits Odia words apart and changes WER.
 Do not use it for Odia, and check which normaliser a published number used before comparing with it.
+`scripts/score.py` reports a second WER after `BasicTextNormalizer` (transformers' code, with its defaults, as the
+Whisper fine-tuning scripts call it with `--do_normalize_eval`), only for comparing with numbers measured that way.
 
 ## Metrics
 

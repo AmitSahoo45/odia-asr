@@ -141,9 +141,12 @@ def test_score_writes_per_clip_rows_and_summary(tmp_path, manifest, monkeypatch)
         ["m2", "b.mp3", "ସେ, କହିଲା", "hi"],
     ], monkeypatch, "--expect-models", "m1,m2")
     with open(out / "scores.csv", encoding="utf-8", newline="") as f:
-        assert len(list(csv.DictReader(f))) == 4
+        rows = list(csv.DictReader(f))
+    assert len(rows) == 4
+    assert {"basic_ref_words", "basic_word_errors"} <= set(rows[0])
     summary = (out / "summary.md").read_text(encoding="utf-8")
-    assert "| m1 | 2 | 0.0 |" in summary
+    assert "WER % after Whisper's BasicTextNormalizer |" in summary
+    assert "| m1 | 2 | 0.0 | 0.0-0.0 | 0.0 | 0.0-0.0 | 0.0 |" in summary
     assert "| m2 | 2 | 60.0 |" in summary  # 3 deletions of 5 reference words
 
 

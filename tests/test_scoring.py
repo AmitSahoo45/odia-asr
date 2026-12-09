@@ -1,6 +1,18 @@
 import pytest
 
-from odia_asr.scoring import bootstrap_ci, cer, score_clip, wer
+from odia_asr.scoring import bootstrap_ci, cer, score_clip, wer, wer_basic
+
+
+def test_whisper_basic_normalizer_splits_words_at_vowel_signs_and_drops_bracketed_text():
+    # BasicTextNormalizer turns combining marks into spaces: "ସେ କହିଲା" becomes "ସ କହ ଲ", three "words", and a missing
+    # vowel sign is no longer an error. Our normaliser keeps the marks: one substitution in two words.
+    s = score_clip("ସେ କହିଲା ।", "ସ କହିଲା")
+    assert (s.ref_words, s.word_errors) == (2, 1)
+    assert (s.basic_ref_words, s.basic_word_errors) == (3, 0)
+    assert wer_basic([s]) == 0.0
+    # It also removes text between <...> or [...], so a <|notimestamps|> left in a hypothesis costs nothing there.
+    s = score_clip("କ ଖ", "<|notimestamps|>କ ଖ")
+    assert (s.word_errors, s.basic_word_errors) == (1, 0)
 
 
 def test_identical_after_normalisation_has_no_errors():
