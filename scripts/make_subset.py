@@ -5,7 +5,7 @@ Run in WSL from the repo root:
       --split test --n 50 --name cv27-test-50
 
 Writes data/subsets/<name>/:
-  manifest.csv  clip, sentence, duration_s, client_id, split  (stays on the laptop; score.py reads it)
+  manifest.csv  clip, sentence, duration_s, client_id, split  (stays local; score.py reads it)
   upload.tar    clips.csv (clip, duration_s) and clips/<clip>   (uploaded to Colab with the inference config)
 Clips whose text has no Odia letter are left out first (Common Voice 27.0 has 22 such clips in other.tsv). The pick is
 then the n clips with the smallest sha1("<seed>:<clip>"), so the same arguments give the same subset anywhere, and the

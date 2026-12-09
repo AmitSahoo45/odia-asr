@@ -3,9 +3,10 @@
 # sends SIGNAL to that scenario's job script
 W=$(cd "$(dirname "$0")" && pwd)/work/w-$1
 for i in $(seq 1 240); do
-  if [ -s "$W/pid" ] && grep -q "$2" "$W/console.txt" 2>/dev/null; then
+  pid=$(cat "$W/pid" 2>/dev/null)
+  if [ -n "$pid" ] && grep -q "$2" "$W/console.txt" 2>/dev/null; then
     /usr/bin/sleep "$4"
-    kill -"$3" "$(cat "$W/pid")" && echo "sent $3 to $1"
+    kill -"$3" "$pid" && echo "sent $3 to $1"
     exit 0
   fi
   /usr/bin/sleep 0.5

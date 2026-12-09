@@ -4,7 +4,7 @@ version = "0.1.0"
 description = "Fine-tune OpenAI Whisper to transcribe spoken Odia, including Odia mixed with English."
 readme = "README.md"
 requires-python = ">=3.11,<3.12"
-# Laptop side only: data preparation and scoring. Model code runs on Colab (requirements-colab.txt).
+# Local side only: data preparation and scoring. Model code runs on Colab (requirements-colab.txt).
 dependencies = [
     "rapidfuzz>=3.0",
 ]

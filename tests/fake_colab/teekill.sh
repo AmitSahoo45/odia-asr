@@ -3,12 +3,13 @@
 # the job 2 s later. The job must still stop the machine and finish job.log.
 W=$(cd "$(dirname "$0")" && pwd)/work/w-teekill
 for i in $(seq 1 240); do
-  if [ -s "$W/pid" ] && grep -q "progress 3" "$W/console.txt" 2>/dev/null; then
-    tp=$(ps -ef | awk -v p="$(cat "$W/pid")" '$3 == p && /tee -p/ { print $2 }')
+  pid=$(cat "$W/pid" 2>/dev/null)
+  if [ -n "$pid" ] && grep -q "progress 3" "$W/console.txt" 2>/dev/null; then
+    tp=$(ps -ef 2>/dev/null | awk -v p="$pid" '$3 == p && /tee -p/ { print $2 }')  # ps -ef works in Git Bash too
     [ -n "$tp" ] || { echo "teekill.sh: no tee found" >&2; exit 1; }
     kill -KILL $tp && echo "killed tee $tp"
     /usr/bin/sleep 2
-    kill -TERM "$(cat "$W/pid")"
+    kill -TERM "$pid"
     exit 0
   fi
   /usr/bin/sleep 0.5

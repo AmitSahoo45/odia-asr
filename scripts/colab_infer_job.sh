@@ -7,14 +7,18 @@
 # MAX_MINUTES (default 60), downloads predictions.csv, run_info.json and log.txt into results/RUN/ (the config's out_dir
 # must be /content/odia/out/RUN), and stops the machine. Everything it prints also goes to results/RUN/job.log.
 # Files from an earlier failed run of the same RUN are first moved to results/RUN/earlier-DATE-TIME/.
-# It does not start if another job holds the lock, if a session named SESSION exists, or if the balance is below 50
-# plus the cost of MAX_MINUTES + 30 minutes at the GPU's hourly rate (T4 1.2, L4 2.0, A100 6.7 units).
+# It does not start if another job holds the lock, if a session named SESSION exists, or if the balance is below
+# ODIA_MIN_BALANCE (default 50) plus the cost of MAX_MINUTES + 30 minutes + 1 minute per upload part at the GPU's
+# hourly rate (T4 1.2, L4 2.0, A100 6.7 units).
 # Its EXIT trap stops the machine whatever happens, then lists the sessions until the machine is gone. If colab new
 # fails or is cut short, it watches the session list for about 5 minutes and stops any new session with the job's
-# GPU; it never stops a session that was listed before the job.
+# GPU; it never stops a session that was listed before the job. In case this script dies without its EXIT trap
+# (killed, or the computer shut down), colab_infer.py ends its own kernel 2 minutes after MAX_MINUTES, and Colab then
+# ends the idle machine.
 # Exit code: 0 done; 1 failed (partial predictions are kept as predictions.partial.csv); 2 bad arguments; 124
 # colab_infer.py did not finish in MAX_MINUTES; 128+N ended by signal N; 3 a machine from this job may still be
-# running, or there are more machines than before the job: run colab sessions now.
+# running, or there are more machines than before the job: run colab sessions now. If job.log does not end with
+# "exit code N", this script was killed before it could stop the machine: treat that as exit code 3.
 set -uo pipefail
 trap '' PIPE  # a closed console must not kill the job: the EXIT trap has to stop the machine
 
@@ -37,6 +41,11 @@ if ! [[ $MAX_MINUTES =~ ^[1-9][0-9]{0,2}$ ]] || [ "$MAX_MINUTES" -lt 5 ] || [ "$
   echo "MAX_MINUTES must be a whole number from 5 to 720, not $MAX_MINUTES" >&2
   exit 2
 fi
+FLOOR=${ODIA_MIN_BALANCE:-50}  # the balance, in compute units, that a job must never take the account below
+if ! [[ $FLOOR =~ ^[0-9]{1,4}([.][0-9]{1,2})?$ ]]; then
+  echo "ODIA_MIN_BALANCE must be a number of compute units such as 50 or 20.5, not $FLOOR" >&2
+  exit 2
+fi
 
 cd "$(dirname "$0")/.." || exit 1
 # REQUEST_TIMEOUT is read by the CLI's kernel client (workaround for issue #285); COLAB_CLI_* are set for colab new below
@@ -48,6 +57,7 @@ PARTS="data/subsets/$SUBSET/upload.tar.part"
 [ -f "$CONFIG" ] || { echo "missing $CONFIG" >&2; exit 1; }
 size=$(stat -c %s "$TAR") || exit 1
 [ "$size" -le $((1024 * 1024 * 1024)) ] || { echo "$TAR is over 1 GiB: fetch such data on the machine" >&2; exit 1; }
+parts=$(((size + 16777215) / 16777216))  # 16 MiB parts; the balance checks allow 1 minute for each
 OUT=$(uv run python -c '
 import json, sys
 cfg = json.load(open(sys.argv[1], encoding="utf-8"))
@@ -66,14 +76,15 @@ DL="$R/.download"
 mkdir -p "$R" "$HOME/.cache" || exit 1
 exec 9>"$HOME/.cache/odia-asr-colab-job.lock" || exit 1
 flock -n 9 || { echo "another colab_infer_job.sh is running: wait until it ends" >&2; exit 1; }
-# Files from an earlier failed run of this out_dir are kept, but moved out of the way.
+# Files from an earlier failed run of this out_dir are kept, but moved out of the way (.download becomes download).
 earlier="$R/earlier-$(date +%Y%m%d-%H%M%S)"
-for f in log.txt run_info.json predictions.partial.csv; do
-  [ ! -e "$R/$f" ] || { mkdir -p "$earlier" && mv "$R/$f" "$earlier/"; } || exit 1
+for f in log.txt run_info.json predictions.partial.csv .download; do
+  [ ! -e "$R/$f" ] || { mkdir -p "$earlier" && mv "$R/$f" "$earlier/${f#.}"; } || exit 1
 done
 
 LOG="$R/job.log"
-TMPD=$(mktemp -d) || exit 1
+# Small files, in RAM where possible: with the disk full, the stop at the end must still work
+TMPD=$(mktemp -d -p /dev/shm 2>/dev/null || mktemp -d) || exit 1
 phase=pre   # pre: no machine asked for; new: colab new started; up: colab new succeeded
 EP=''       # this job's machine (endpoint), once known
 CHILD=''
@@ -117,22 +128,44 @@ on_signal() {
 }
 usage_value() { sed -n "s/^$1: \\([0-9.][0-9.]*\\).*/\\1/p" "$2" 2>/dev/null | tail -n 1; }
 
-# Endpoints in the session list $1 that belong to this job: EP once known; otherwise sessions with this job's GPU
-# that were not listed before the job. Lines look like "[name] endpoint | Hardware: T4 | Shape: ... | Variant: ...".
+# Endpoints in the session list $1 that belong to this job: EP once known. Without EP: after a successful colab new,
+# only the session listed as [S]; after a failed or cut-short colab new, sessions with this job's GPU that were not
+# listed before the job. Lines look like "[name] endpoint | Hardware: T4 | Shape: ... | Variant: ...".
 job_sessions() {
   if [ -n "$EP" ]; then
     awk -v e="$EP" '/ \| Hardware: / && $2 == e { print $2 }' "$1"
+  elif [ "$phase" = up ]; then  # never pick by GPU here: a runtime opened in the browser meanwhile would match
+    awk -v n="[$S]" '/ \| Hardware: / && $1 == n { print $2 }' "$1"
   else
     awk -v g="$GPU" 'FILENAME == ARGV[1] { old[$1] = 1; next }
       / \| Hardware: / && $5 == g && !($2 in old) { print $2 }' "$TMPD/before.endpoints" "$1"
   fi
 }
 
+# Sets EP from the colab CLI's own list of sessions, ~/.config/colab-cli/sessions.json (no network call). S stays in
+# that list until colab stop -s S succeeds. Python from the project environment, not uv run: no sync, no lock.
+read_ep() {
+  local try
+  for try in 1 2 3; do  # the CLI rewrites the file in place, so a read can catch it half written
+    bg "$TMPD/ep.out" timeout -k 10 60 "$UV_PROJECT_ENVIRONMENT/bin/python" -c '
+import json, os, sys
+with open(os.path.expanduser("~/.config/colab-cli/sessions.json"), encoding="utf-8") as f:
+    print("endpoint", json.load(f)[sys.argv[1]]["endpoint"])
+' "$S"
+    EP=$(sed -n 's/^endpoint \([A-Za-z0-9][A-Za-z0-9._-]*\)$/\1/p' "$TMPD/ep.out" | tail -n 1)
+    [ -z "$EP" ] || return 0
+    [ "$try" -eq 3 ] || bg - sleep 1
+  done
+  return 1
+}
+
 stop_machine() {  # returns 0 once the session list shows no machine of this job
   local try tries targets t polls=1 quiet=0 found=0
   if [ "$phase" = up ]; then
-    say "stopping $S ($EP)"
-    bg +"$LOG" timeout -k 30 400 colab stop -s "$S"
+    [ -n "$EP" ] || read_ep  # for example after a signal cut the first read short
+    say "stopping $S (${EP:-endpoint unknown})"
+    bg "$TMPD/stop.out" timeout -k 30 400 colab stop -s "$S"
+    show "$TMPD/stop.out"
   elif ! grep -qE 'Backend rejected accelerator|Allocation refused' "$TMPD/new.out" 2>/dev/null; then
     polls=10  # a machine from a failed or cut-short colab new can show up minutes later, as [?] (issue #263)
     say "colab new did not finish: watching the session list for a new $GPU session for about 5 minutes"
@@ -149,7 +182,8 @@ stop_machine() {  # returns 0 once the session list shows no machine of this job
         found=1
         for t in $targets; do
           say "stopping $t"
-          bg +"$LOG" timeout -k 30 400 colab stop -s "$t"
+          bg "$TMPD/stop.out" timeout -k 30 400 colab stop -s "$t"
+          show "$TMPD/stop.out"
         done
       fi
     else
@@ -161,9 +195,14 @@ stop_machine() {  # returns 0 once the session list shows no machine of this job
 }
 
 report_usage() {  # returns 1 if more machines are assigned than before the job
-  local try after balance_end
+  local try after='' balance_end
   for try in 1 2; do
-    bg "$TMPD/usage.end" timeout -k 30 300 colab usage || { say "colab usage failed after the job"; return 0; }
+    if ! bg "$TMPD/usage.end" timeout -k 30 300 colab usage; then
+      say "colab usage failed after the job"
+      [ -n "$after" ] || return 0
+      say "WARNING: colab usage showed $after machines assigned after the job, $assigned_before before it"
+      return 1
+    fi
     after=$(sed -n 's/^Active assignments: \([0-9][0-9]*\).*/\1/p' "$TMPD/usage.end")
     { [ -n "$after" ] && [ "$after" -gt "$assigned_before" ]; } || break
     bg - sleep 30
@@ -173,8 +212,8 @@ report_usage() {  # returns 1 if more machines are assigned than before the job
   if [ -n "$balance_end" ]; then
     say "balance $balance before the job, $balance_end after: $(awk -v a="$balance" -v b="$balance_end" \
       'BEGIN { printf "%.2f", a - b }') units used (account-wide)"
-    if awk -v b="$balance_end" 'BEGIN { exit !(b + 0 < 50) }'; then
-      say "WARNING: the balance is below 50 units: pause and tell Amit"
+    if awk -v b="$balance_end" -v f="$FLOOR" 'BEGIN { exit !(b + 0 < f + 0) }'; then
+      say "WARNING: the balance is below $FLOOR units"
     fi
   fi
   if [ -n "$after" ] && [ "$after" -gt "$assigned_before" ]; then
@@ -187,17 +226,19 @@ report_usage() {  # returns 1 if more machines are assigned than before the job
 finish() {
   local status=$?
   trap '' HUP INT TERM
+  rm -f "$PARTS"[0-9]*  # first, to free the disk space the job used before the stop needs any
   if [ "$phase" != pre ]; then
     if stop_machine; then
       say "no machine from this job is left"
     else
-      say "WARNING: a machine from this job may still be running: run colab sessions, stop any session that was not listed before the job, and tell Amit"
+      say "WARNING: a machine from this job may still be running: run colab sessions and stop any session" \
+        "that was not listed before the job"
       status=3
     fi
     report_usage || status=3
   fi
-  rm -f "$PARTS"[0-9]*
-  rm -rf "$TMPD" "$DL"
+  rm -rf "$TMPD"
+  [ ! -d "$DL" ] || rmdir "$DL" 2>/dev/null || say "downloaded files kept in $DL"
   say "exit code $status"
   exec >&- 2>&-
   local i  # give tee up to 5 s to write the last lines; never wait for it without a limit
@@ -226,9 +267,10 @@ show "$TMPD/usage.before"
 balance=$(usage_value 'Current balance' "$TMPD/usage.before")
 assigned_before=$(sed -n 's/^Active assignments: \([0-9][0-9]*\).*/\1/p' "$TMPD/usage.before")
 [ -n "$balance" ] && [ -n "$assigned_before" ] || { say "cannot read the balance from colab usage"; exit 1; }
-need=$(awk -v r="$RATE" -v m="$MAX_MINUTES" 'BEGIN { printf "%.2f", 50 + r * (m + 30) / 60 }')
+need=$(awk -v f="$FLOOR" -v r="$RATE" -v m="$MAX_MINUTES" -v p="$parts" \
+  'BEGIN { printf "%.2f", f + r * (m + 30 + p) / 60 }')
 if ! awk -v b="$balance" -v n="$need" 'BEGIN { exit !(b + 0 >= n + 0) }'; then
-  say "balance $balance is below $need (50 + $RATE units/h for $MAX_MINUTES + 30 min): not starting; tell Amit"
+  say "balance $balance is below $need ($FLOOR + $RATE units/h for $MAX_MINUTES + 30 + $parts min): not starting"
   exit 1
 fi
 bg "$TMPD/sessions.before" timeout -k 30 300 colab sessions
@@ -240,32 +282,34 @@ if awk -v n="[$S]" '$1 == n { f = 1 } END { exit !f }' "$TMPD/sessions.before"; 
   say "a session named $S exists: stop it first or use another name"
   exit 1
 fi
+named=$(awk '/ \| Hardware: / && $1 != "[?]" { printf " %s", $1 }' "$TMPD/sessions.before")
+[ -z "$named" ] || say "note: sessions made with colab new are running:$named. A killed job can leave one" \
+  "behind: stop it if it is not in use"
 
-# 2. Machine
+# 2. Machine. colab new sends one assignment request: if a retry were refused, colab new would report a refusal, and
+# a machine from the first, timed-out request would show up later without being watched for.
 phase=new
 say "starting a $GPU machine named $S"
-bg "$TMPD/new.out" timeout -k 30 1500 env COLAB_CLI_REQUEST_TIMEOUT=300 COLAB_CLI_ASSIGN_RETRIES=1 \
+bg "$TMPD/new.out" timeout -k 30 1500 env COLAB_CLI_REQUEST_TIMEOUT=300 COLAB_CLI_ASSIGN_RETRIES=0 \
   colab new -s "$S" --gpu "$GPU"
 rc=$?
 show "$TMPD/new.out"
 [ "$rc" -eq 0 ] || { say "colab new failed (exit code $rc)"; exit 1; }
 phase=up
-for try in 1 2 3; do
-  if bg "$TMPD/sessions.new" timeout -k 30 300 colab sessions; then
-    EP=$(awk -v n="[$S]" '$1 == n && / \| Hardware: / { print $2; exit }' "$TMPD/sessions.new")
-    [ -z "$EP" ] || break
-  fi
-  bg - sleep 10
-done
-[ -n "$EP" ] || { show "$TMPD/sessions.new"; say "cannot find $S in the session list"; exit 1; }
+if ! read_ep; then
+  show "$TMPD/ep.out"
+  say "cannot read the endpoint of $S from ~/.config/colab-cli/sessions.json"
+  exit 1
+fi
 say "machine $S is $EP"
 if bg "$TMPD/usage.new" timeout -k 30 300 colab usage; then
   show "$TMPD/usage.new"
   rate_now=$(usage_value 'Usage rate' "$TMPD/usage.new")
   balance_now=$(usage_value 'Current balance' "$TMPD/usage.new")
   if [ -n "$rate_now" ] && [ -n "$balance_now" ] && ! awk -v b="$balance_now" -v r="$rate_now" -v t="$RATE" \
-    -v m="$MAX_MINUTES" 'BEGIN { if (r + 0 < t + 0) r = t; exit !(b - r * (m + 20) / 60 >= 50) }'; then
-    say "at $rate_now units/h this job could take the balance below 50: stopping; tell Amit"
+    -v m="$MAX_MINUTES" -v p="$parts" -v f="$FLOOR" \
+    'BEGIN { if (r + 0 < t + 0) r = t; exit !(b - r * (m + 20 + p) / 60 >= f + 0) }'; then
+    say "at $rate_now units/h this job could take the balance below $FLOOR: stopping"
     exit 1
   fi
 fi
@@ -319,22 +363,29 @@ put "$CONFIG" /content/odia/infer_config.json || { say "upload of $CONFIG failed
 say "uploaded $TAR in $n part(s), sha256 checked, and $CONFIG"
 
 # 4. The job. colab exec also ends while the job still runs (a dropped connection, 30 min without output); then a
-# cell queued behind the job's cell tells when the job has ended.
+# cell queued behind the job's cell tells when the job has ended. ODIA_MAX_SECONDS makes colab_infer.py end its own
+# kernel 2 minutes after the deadline, in case this script is no longer there to stop the machine.
 deadline=$(($(date +%s) + MAX_MINUTES * 60))
 say "running scripts/colab_infer.py"
 bg - timeout -k 30 $((MAX_MINUTES * 60)) colab exec -s "$S" --timeout 1800 \
-  --env ODIA_INFER_CONFIG=/content/odia/infer_config.json -f scripts/colab_infer.py
+  --env ODIA_INFER_CONFIG=/content/odia/infer_config.json --env ODIA_MAX_SECONDS=$((MAX_MINUTES * 60 + 120)) \
+  -f scripts/colab_infer.py
 rc=$?
 finished=0
 if [ "$rc" -eq 0 ]; then
   finished=1
 else
   say "colab exec ended with exit code $rc: waiting for the job to end"
-  for try in 1 2 3 4 5; do
+  while :; do  # until the deadline: a network outage can last a while
     left=$((deadline - $(date +%s)))
     [ "$left" -ge 60 ] || break
     if cell "$TMPD/idle.py" "$left" && grep -q '^odia-job-idle' "$TMPD/cell.out"; then
       finished=1
+      break
+    fi
+    # Not on "To authorize colab-cli": after the first hour the CLI also asks to sign in when the network is down
+    if grep -qE "appears to be lost|Session '[^']*' not found" "$TMPD/cell.out"; then
+      say "the colab CLI has lost the machine: not waiting any longer"
       break
     fi
     bg - sleep 20
@@ -342,22 +393,38 @@ else
 fi
 
 # 5. Downloads. Success is judged from log.txt, because colab exec's exit code also covers a lost connection.
-fetch() {  # downloads $OUT/$1 into $DL, trying three times
-  local try
+# fetch FILE: downloads $OUT/FILE into $DL, trying three times. Returns 1 if it failed, 2 if the other files are not
+# worth trying either: FILE or the session is not there, or the machine never answered.
+fetch() {
+  local try r hung=0
   for try in 1 2 3; do
     rm -f "$DL/$1"
-    if bg - timeout -k 30 300 colab download -s "$S" "$OUT/$1" "$DL/$1" && [ -s "$DL/$1" ]; then return 0; fi
-    bg - sleep 10
+    bg "$TMPD/dl.out" timeout -k 30 300 colab download -s "$S" "$OUT/$1" "$DL/$1"
+    r=$?
+    show "$TMPD/dl.out"
+    if [ "$r" -eq 0 ] && [ -s "$DL/$1" ]; then return 0; fi
+    if grep -qE "File or directory not found|Session '[^']*' not found" "$TMPD/dl.out"; then
+      say "$1 or the session is not there"
+      return 2
+    fi
+    [ "$r" -ne 124 ] && [ "$r" -ne 137 ] || hung=$((hung + 1))
+    [ "$try" -eq 3 ] || bg - sleep 10
   done
   say "download of $1 failed"
+  [ "$hung" -lt 3 ] || return 2
   return 1
 }
 mkdir -p "$DL" || exit 1
-fetch log.txt
-fetch run_info.json
-fetch predictions.csv
-if [ -s "$DL/log.txt" ] && [ -s "$DL/run_info.json" ] && [ -s "$DL/predictions.csv" ] \
-  && grep -q 'all done; outputs in' "$DL/log.txt"; then
+ok=1
+# In the order colab_infer.py makes them: when one is not on the machine, the later ones are not either. After other
+# failures (network, server errors) the later files are still fetched, to be kept as partial results.
+for f in log.txt predictions.csv run_info.json; do
+  fetch "$f"
+  r=$?
+  [ "$r" -eq 0 ] || ok=0
+  [ "$r" -ne 2 ] || break
+done
+if [ "$ok" -eq 1 ] && grep -q 'all done; outputs in' "$DL/log.txt"; then
   mv -f "$DL/log.txt" "$DL/run_info.json" "$DL/predictions.csv" "$R/" || exit 1
   [ "$rc" -eq 0 ] || say "colab exec ended with exit code $rc, but colab_infer.py finished"
   say "done: outputs in $R"

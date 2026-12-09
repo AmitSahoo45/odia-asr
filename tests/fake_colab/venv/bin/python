@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# fake project Python ($UV_PROJECT_ENVIRONMENT/bin/python) for the job-script test: only the job's read of the colab
+# CLI's sessions.json, "python -c CODE NAME", answered from the fake colab's state (no Python). mode.epread=fail makes
+# every read fail as on a half-written file; mode.epread=slow makes each read take 5 s.
+ST=${FAKE_STATE:?}
+case $2 in
+  *sessions.json*) ;;
+  *) echo "fake python: only the sessions.json read is supported" >&2; exit 2 ;;
+esac
+case $(cat "$ST/mode.epread" 2>/dev/null) in
+  fail) echo "json.decoder.JSONDecodeError: Expecting value: line 1 column 1 (char 0)" >&2; exit 1 ;;
+  slow) /usr/bin/sleep 5 ;;
+esac
+ep=$(awk -v n="$3" '$1 == n { print $2 }' "$ST/local")
+[ -n "$ep" ] || { echo "KeyError: '$3'" >&2; exit 1; }
+echo "endpoint $ep"

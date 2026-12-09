@@ -12,13 +12,18 @@ if [ -s "$ST/pending" ]; then  # late orphans: "endpoint hardware epoch"
   awk -v now="$now" '$3 > now' "$ST/pending" >"$ST/pending.tmp"; mv "$ST/pending.tmp" "$ST/pending"
 fi
 cmd=$1; shift
-sess=''; gpu=''; file=''; pos=()
+# failcalls holds "COMMAND N" lines: the Nth call of COMMAND fails as if the network were down
+count=$(($(cat "$ST/count.$cmd" 2>/dev/null || echo 0) + 1))
+echo "$count" >"$ST/count.$cmd"
+if grep -qx "$cmd $count" "$ST/failcalls" 2>/dev/null; then echo "Error: network down" >&2; exit 1; fi
+sess=''; gpu=''; file=''; pos=(); envs=()
 while [ $# -gt 0 ]; do
   case $1 in
     -s) sess=$2; shift 2 ;;
     --gpu) gpu=$2; shift 2 ;;
     -f) file=$2; shift 2 ;;
-    --timeout|--env) shift 2 ;;
+    --env) envs+=("$2"); shift 2 ;;
+    --timeout) shift 2 ;;
     *) pos+=("$1"); shift ;;
   esac
 done
@@ -39,6 +44,10 @@ case $cmd in
     done <"$ST/assign" ;;
   new)
     echo "[colab] Creating session '$sess'..."
+    # the job must send a single assignment request (see colab_infer_job.sh, step 2)
+    if [ "${COLAB_CLI_ASSIGN_RETRIES:-3}" != 0 ]; then
+      echo "fake colab: COLAB_CLI_ASSIGN_RETRIES is ${COLAB_CLI_ASSIGN_RETRIES:-3}, not 0" >&2; exit 9
+    fi
     case $(mode new) in
       400) echo "[colab] Backend rejected accelerator '$gpu'. You may not have quota or entitlement" >&2; exit 1 ;;
       orphan) /usr/bin/sleep 2; echo "gpu-orphan-$RANDOM $gpu $((now + 5))" >>"$ST/pending"
@@ -49,6 +58,7 @@ case $cmd in
     echo "$ep $gpu" >>"$ST/assign"
     awk -v n="$sess" '$1 != n' "$ST/local" >"$ST/local.tmp"; mv "$ST/local.tmp" "$ST/local"
     echo "$sess $ep" >>"$ST/local"
+    [ ! -s "$ST/duringjob" ] || cat "$ST/duringjob" >>"$ST/assign"  # a runtime opened in the browser meanwhile
     echo "[colab] Session READY." ;;
   exec)
     [ -n "$(ep_of "$sess")" ] || { echo "[colab] Session '$sess' not found." >&2; exit 1; }
@@ -66,6 +76,7 @@ case $cmd in
         while [ -f "$ST/busy" ]; do /usr/bin/sleep 1; done
         echo odia-job-idle ;;
       colab_infer.py)
+        for e in "${envs[@]}"; do echo "${e#*=}" >"$ST/env.${e%%=*}"; done
         out=$(sed -n 's/.*"out_dir": *"\([^"]*\)".*/\1/p' "$R/content/odia/infer_config.json")
         mkdir -p "$R$out"
         job() {
@@ -76,6 +87,8 @@ case $cmd in
           echo "00:00:03 all done; outputs in $out" >>"$R$out/log.txt"
         }
         case $(mode exec) in
+          nooutput) echo "FileNotFoundError: [Errno 2] No such file or directory: '/content/odia/data/clips.csv'" >&2
+                    exit 1 ;;
           lost) touch "$ST/busy"; ( /usr/bin/sleep 8; job; rm -f "$ST/busy" ) >/dev/null 2>&1 &
                 /usr/bin/sleep 2; echo "RuntimeError: Connection was lost." >&2; exit 1 ;;
           prune) awk -v n="$sess" '$1 != n' "$ST/local" >"$ST/local.tmp"; mv "$ST/local.tmp" "$ST/local"
@@ -95,8 +108,16 @@ case $cmd in
   download)
     [ -n "$(ep_of "$sess")" ] || { echo "[colab] Session '$sess' not found." >&2; exit 1; }
     src="$R/${pos[0]#/}"
-    [ -f "$src" ] || { echo "[colab] Download failed: 404" >&2; exit 1; }
-    cp "$src" "${pos[1]}" && echo "[colab] Downloaded ${pos[0]}" ;;
+    [ -f "$src" ] || { echo "[colab] Download failed: File or directory not found: ${pos[0]}"; exit 1; }
+    case $(mode download) in
+      fail) echo "[colab] Download failed: HTTPSConnectionPool: Read timed out. (read timeout=300)"; exit 1 ;;
+      trunc) if [ "${src##*/}" = predictions.csv ]; then  # the disk fills up while the file is written
+               head -c 20 "$src" >"${pos[1]}"; echo "[colab] Download failed: [Errno 28] No space left on device"
+               exit 1
+             fi ;;
+      slow) [ "${src##*/}" != predictions.csv ] || /usr/bin/sleep 30 ;;
+    esac
+    cp "$src" "${pos[1]}" && echo "[colab] Downloaded '${pos[0]}' to '${pos[1]}'" ;;
   stop)
     if once stop_fail; then echo "[colab] Stopping session '$sess'..."; echo "ColabRequestError: 503" >&2; exit 1; fi
     ep=$(ep_of "$sess")

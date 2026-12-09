@@ -173,6 +173,32 @@ def test_colab_infer_survives_colab_exec_env_prelude():
     compile(prelude + source, "<colab exec cell>", "exec")  # a "from __future__" import fails here
 
 
+@pytest.mark.parametrize("limit, body, code", [
+    ("0.5", "time.sleep(2)", 124),                     # main() starts the limit before the run
+    ("0.5", "pass", 0),                                # and cancels it when the run returns
+    ("0.5", "raise SystemExit('models failed')", 0),   # or fails: a notebook kernel lives on after SystemExit
+    ("", "time.sleep(2)", 0),                          # no limit unless ODIA_MAX_SECONDS is set
+])
+def test_colab_infer_ends_itself_after_odia_max_seconds(limit, body, code):
+    # colab_infer_job.sh passes ODIA_MAX_SECONDS so that a run cannot outlive a job script that died. runpy.run_path
+    # returns a copy of the globals, so the stub run goes into main()'s own __globals__; torch is never imported.
+    program = (
+        "import runpy, time\n"
+        f"g = runpy.run_path({str(SCRIPTS / 'colab_infer.py')!r})\n"
+        "def transcribe():\n"
+        f"    {body}\n"
+        "g['main'].__globals__['transcribe'] = transcribe\n"
+        "try:\n"
+        "    g['main']()\n"
+        "except SystemExit:\n"
+        "    pass\n"
+        "time.sleep(2)\n"
+    )
+    env = {**os.environ, "ODIA_MAX_SECONDS": limit}
+    result = subprocess.run([sys.executable, "-c", program], env=env, timeout=30)
+    assert result.returncode == code
+
+
 def test_every_colab_config_has_a_run_folder_unique_labels_and_num_beams():
     # colab_infer_job.sh downloads from out_dir into results/<run>/, score.py matches models by label, and every model
     # must decode the same way, so each config pins num_beams.
@@ -215,4 +241,15 @@ def test_colab_job_refuses_bad_arguments_before_any_colab_call(tmp_path, args, c
     result = subprocess.run(["bash", str(JOB), *args], capture_output=True, text=True, env=env, timeout=60)
     assert result.returncode == code, result.stderr
     assert message in result.stderr
+    assert not (tmp_path / ".cache").exists()
+
+
+@needs_bash
+@pytest.mark.parametrize("floor", ["ten", "-5", "50.123", "1e3"])
+def test_colab_job_refuses_a_bad_balance_floor(tmp_path, floor):
+    env = {**os.environ, "HOME": str(tmp_path), "PATH": "/usr/bin:/bin", "ODIA_MIN_BALANCE": floor}
+    args = ["cv27-test-50", "configs/zero-shot-cv27-test-50.json"]
+    result = subprocess.run(["bash", str(JOB), *args], capture_output=True, text=True, env=env, timeout=60)
+    assert result.returncode == 2, result.stderr
+    assert "ODIA_MIN_BALANCE must be a number" in result.stderr
     assert not (tmp_path / ".cache").exists()

@@ -58,6 +58,10 @@ dist/
 .env
 *.token
 
+# Private project notes: kept on disk, never published
+/docs/odia-asr-handoff.md
+/docs/compute-log.md
+
 # OS and editor files
 .DS_Store
 Thumbs.db

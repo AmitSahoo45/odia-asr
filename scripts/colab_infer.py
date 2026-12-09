@@ -1,10 +1,14 @@
-"""Transcribe a set of clips with one or more Whisper models. Runs on the Colab GPU machine, not on the laptop.
+"""Transcribe a set of clips with one or more Whisper models. Runs on the Colab GPU machine.
 
 Run it from WSL with a long idle timeout (colab exec gives up after 30 s without output by default, while the job keeps
 running on the machine):
   colab exec -s NAME --timeout 1800 --env ODIA_INFER_CONFIG=/content/odia/infer_config.json -f scripts/colab_infer.py
 or on the machine itself: python colab_infer.py --config /content/odia/infer_config.json
 scripts/colab_infer_job.sh runs a whole job from WSL: machine, uploads, this script, downloads, stop.
+
+If $ODIA_MAX_SECONDS is set, the script ends its own process (the notebook kernel) with exit code 124 after that many
+seconds. colab_infer_job.sh sets it to 2 minutes past the job's time limit, so that a run cannot keep the machine busy
+after the job script has died; Colab then ends the idle machine.
 
 The config path comes from --config, else $ODIA_INFER_CONFIG, else /content/odia/infer_config.json. Example config:
 {
@@ -49,6 +53,7 @@ import os
 import platform
 import re
 import tarfile
+import threading
 import time
 import traceback
 from pathlib import Path
@@ -117,7 +122,27 @@ def generation_settings(model) -> dict:
     }
 
 
+def start_time_limit():
+    """Ends this process with exit code 124 after $ODIA_MAX_SECONDS seconds. Returns the timer, or None if unset."""
+    limit = os.environ.get("ODIA_MAX_SECONDS")
+    if not limit:
+        return None
+    timer = threading.Timer(float(limit), os._exit, (124,))
+    timer.daemon = True
+    timer.start()
+    return timer
+
+
 def main() -> None:
+    timer = start_time_limit()  # before the slow imports, so that the limit covers them too
+    try:
+        transcribe()
+    finally:
+        if timer is not None:
+            timer.cancel()
+
+
+def transcribe() -> None:
     path = config_path()
     with open(path, encoding="utf-8") as f:
         cfg = json.load(f)

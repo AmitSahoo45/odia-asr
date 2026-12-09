@@ -48,7 +48,7 @@ Keeping test clips, test speakers, recordings of test sentences and clips withou
 - The other 58 validated speakers outside test recorded only sentences that are in test, so none of their validated clips
   can be used without leaking test text.
 - So Common Voice 27.0 gives at most about 11.7 h for training, 7.4 h of it unreviewed, and almost all of it from two
-  voices. A second training set with many speakers is needed; see the dataset section of the handoff.
+  voices. A second training set with many speakers is needed.
 
 ## Text
 
