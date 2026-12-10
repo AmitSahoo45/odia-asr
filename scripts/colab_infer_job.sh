@@ -2,14 +2,14 @@
 # Runs one Colab inference job. Run it in WSL Ubuntu as the normal user (any working folder):
 #   bash -l scripts/colab_infer_job.sh SUBSET CONFIG [GPU] [SESSION] [MAX_MINUTES]
 #   bash -l scripts/colab_infer_job.sh cv27-test-50 configs/zero-shot-cv27-test-50.json T4 odia-eval1 30
-# It starts a GPU machine (T4 by default, L4 or A100) named SESSION, uploads data/subsets/SUBSET/upload.tar (made by
+# It starts a GPU machine (T4 by default, L4, G4 or A100) named SESSION, uploads data/subsets/SUBSET/upload.tar (made by
 # scripts/make_subset.py) in 16 MiB parts with a sha256 check, uploads CONFIG, runs scripts/colab_infer.py for at most
 # MAX_MINUTES (default 60), downloads predictions.csv, run_info.json and log.txt into results/RUN/ (the config's out_dir
 # must be /content/odia/out/RUN), and stops the machine. Everything it prints also goes to results/RUN/job.log.
 # Files from an earlier failed run of the same RUN are first moved to results/RUN/earlier-DATE-TIME/.
 # It does not start if another job holds the lock, if a session named SESSION exists, or if the balance is below
 # ODIA_MIN_BALANCE (default 50) plus the cost of MAX_MINUTES + 30 minutes + 1 minute per upload part at the GPU's
-# hourly rate (T4 1.2, L4 2.0, A100 6.7 units).
+# hourly rate (T4 1.4, L4 2.0, G4 10.0, A100 6.7 units; the G4 figure is a third-party one).
 # Its EXIT trap stops the machine whatever happens, then lists the sessions until the machine is gone. If colab new
 # fails or is cut short, it watches the session list for about 5 minutes and stops any new session with the job's
 # GPU; it never stops a session that was listed before the job. In case this script dies without its EXIT trap
@@ -29,11 +29,12 @@ CONFIG=$2
 GPU=${3:-T4}
 S=${4:-odia-job}
 MAX_MINUTES=${5:-60}
-case $GPU in  # compute units per hour, rounded up from the rates measured in November 2026
-  T4) RATE=1.2 ;;
+case $GPU in  # compute units per hour, rounded up from colab usage (November and December 2026); G4: third-party
+  T4) RATE=1.4 ;;
   L4) RATE=2.0 ;;
+  G4) RATE=10.0 ;;
   A100) RATE=6.7 ;;
-  *) echo "GPU must be T4, L4 or A100, not $GPU" >&2; exit 2 ;;
+  *) echo "GPU must be T4, L4, G4 or A100, not $GPU" >&2; exit 2 ;;
 esac
 [[ $SUBSET =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || { echo "SUBSET must be a folder name, not $SUBSET" >&2; exit 2; }
 [[ $S =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$ ]] || { echo "SESSION must be letters, digits, - and _, not $S" >&2; exit 2; }

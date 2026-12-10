@@ -3,11 +3,11 @@
   "work_dir": "/content/odia/data",
   "out_dir": "/content/odia/out/zero-shot-cv27-test-50",
   "batch_size": 16,
-  "max_new_tokens": 400,
+  "max_new_tokens": 444,
   "models": [
     {"label": "whisper-small-zero-shot", "name": "openai/whisper-small",
-     "generate": {"task": "transcribe", "num_beams": 1}},
+     "generate": {"task": "transcribe", "num_beams": 1, "max_new_tokens": 444}},
     {"label": "auro-whisper-cli-small-or", "name": "auro/whisper-cli-small-or",
-     "generate": {"use_cache": true, "num_beams": 1}}
+     "generate": {"use_cache": true, "num_beams": 1, "max_new_tokens": 447}}
   ]
 }

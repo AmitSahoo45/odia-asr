@@ -1,15 +1,27 @@
 #!/usr/bin/env bash
-# Fake colab CLI (0.8.1 output formats) for testing scripts/colab_infer_job.sh. State lives in $FAKE_STATE.
+# Fake colab CLI (0.8.1 output formats) for testing scripts/colab_infer_job.sh and scripts/colab_train_job.sh. State
+# lives in $FAKE_STATE.
 ST=${FAKE_STATE:?}
 mkdir -p "$ST/remote"
 touch "$ST/assign" "$ST/local" "$ST/pending"
 echo "$(date +%H:%M:%S) colab $*" >>"$ST/calls.log"
 mode() { [ -f "$ST/mode.$1" ] && cat "$ST/mode.$1"; }
 once() { [ -f "$ST/once.$1" ] && { rm -f "$ST/once.$1"; return 0; }; return 1; }
+drop() { awk -v e="$1" '$1 != e' "$ST/assign" >"$ST/assign.tmp"; mv "$ST/assign.tmp" "$ST/assign"; }
 now=$(date +%s)
 if [ -s "$ST/pending" ]; then  # late orphans: "endpoint hardware epoch"
   awk -v now="$now" '$3 <= now { print $1, $2 }' "$ST/pending" >>"$ST/assign"
   awk -v now="$now" '$3 > now' "$ST/pending" >"$ST/pending.tmp"; mv "$ST/pending.tmp" "$ST/pending"
+fi
+# the watchdog that ready.py starts: "epoch endpoint"; at that time the server forgets the machine (mode.watchdog=broken:
+# the release request does not work)
+if [ -s "$ST/watchdog" ] && [ "$(mode watchdog)" != broken ]; then
+  read -r at wep <"$ST/watchdog"
+  if [ "$now" -ge "$at" ]; then
+    drop "$wep"
+    rm -f "$ST/watchdog"
+    echo "$wep" >>"$ST/released"
+  fi
 fi
 cmd=$1; shift
 # failcalls holds "COMMAND N" lines: the Nth call of COMMAND fails as if the network were down
@@ -28,7 +40,76 @@ while [ $# -gt 0 ]; do
   esac
 done
 ep_of() { awk -v n="$1" '$1 == n { print $2 }' "$ST/local"; }
+# lost SESSION: the session is in the local list, but the server no longer has its machine (released, say)
+lost() {
+  local ep
+  ep=$(ep_of "$1")
+  [ -n "$ep" ] && ! awk -v e="$ep" '$1 == e { f = 1 } END { exit !f }' "$ST/assign"
+}
+need_session() {
+  [ -n "$(ep_of "$sess")" ] || { echo "[colab] Session '$sess' not found." >&2; exit 1; }
+  if lost "$sess"; then
+    awk -v n="$sess" '$1 != n' "$ST/local" >"$ST/local.tmp"; mv "$ST/local.tmp" "$ST/local"
+    echo "[colab] Session '$sess' appears to be lost (404/401). Cleaning up." >&2
+    exit 1
+  fi
+}
 R="$ST/remote"
+
+# The fake colab_train.py, in fake time: $ST/train_steps steps (default 6) of 1 s each, a snapshot every second step
+# (two 3 kB parts, listed in snapshot.sha256; the two newest kept), then the outputs. mode.train: fail (fails at step
+# 3, after the first snapshot), drain (the balance drops to 40 at step 3), badsha (the first snapshot's list has a wrong
+# sha256), slow (1000 steps: runs into ODIA_MAX_SECONDS, then ends as the real one does, with exit code 124).
+train_run() {
+  local o=$1 out=$2 steps limit t0 s
+  steps=$(cat "$ST/train_steps" 2>/dev/null || echo 6)
+  [ "$(mode train)" != slow ] || steps=1000
+  limit=$(cat "$ST/env.ODIA_MAX_SECONDS" 2>/dev/null)
+  t0=$(date +%s)
+  echo "00:00:01 colab_train.py started" >"$o/log.txt"
+  printf 'model,clip,hypothesis,detected_language\n' >"$o/predictions.csv"
+  echo '{"outputs": []}' >"$o/run_info.json"
+  for s in $(seq 1 "$steps"); do
+    /usr/bin/sleep 1
+    if [ -n "$limit" ] && [ $(($(date +%s) - t0)) -ge "$limit" ]; then
+      echo "00:00:02 (time limit: the process ends itself)" >>"$o/log.txt"
+      return 124
+    fi
+    echo "00:00:02 step $s" >>"$o/log.txt"
+    echo "progress $s"
+    [ $((s % 2)) -ne 0 ] || train_snapshot "$o" "$s"
+    if [ "$s" -eq 3 ]; then
+      case $(mode train) in
+        fail) echo "00:00:03 FAILED: SystemExit: loss is nan at step 3" >>"$o/log.txt"; return 1 ;;
+        drain) echo 40.00 >"$ST/balance" ;;
+      esac
+    fi
+  done
+  for s in 000 001; do head -c 5000 /dev/urandom >"$o/model.tar.part$s"; done
+  echo "step,loss" >"$o/train_log.csv"
+  echo "clip,hypothesis" >"$o/dev_predictions.csv"
+  echo x | gzip >"$o/train_items.csv.gz"
+  printf 'model,clip,hypothesis,detected_language\nm1,c1,x,\n' >"$o/predictions-t1.csv"
+  echo "m1,c1,x," >>"$o/predictions.csv"
+  (cd "$o" && sha256sum model.tar.part000 model.tar.part001 train_log.csv dev_predictions.csv train_items.csv.gz \
+    predictions-t1.csv) >"$o/outputs.sha256"
+  echo "00:00:09 all done; outputs in $out" >>"$o/log.txt"
+}
+train_snapshot() {
+  local o=$1 name p old
+  name=snapshot-$(printf %06d "$2").tar
+  for p in 000 001; do head -c 3000 /dev/urandom >"$o/$name.part$p"; done
+  (cd "$o" && sha256sum "$name.part000" "$name.part001") >"$o/snapshot.sha256.tmp"
+  if [ "$(mode train)" = badsha ] && [ ! -e "$ST/badsha.done" ]; then
+    sed -i '1s/^[0-9a-f]\{8\}/00000000/' "$o/snapshot.sha256.tmp"
+    touch "$ST/badsha.done"
+  fi
+  mv "$o/snapshot.sha256.tmp" "$o/snapshot.sha256"
+  for old in $(cd "$o" && ls snapshot-*.tar.part000 | sed 's/\.part000$//' | sort | head -n -2); do
+    rm -f "$o/$old".part*
+  done
+}
+
 case $cmd in
   usage)
     n=$(wc -l <"$ST/assign" | tr -d ' ')
@@ -37,6 +118,9 @@ case $cmd in
     echo "Active assignments: $n" ;;
   sessions)
     if once sessions_fail; then echo "Error: network down" >&2; exit 1; fi
+    # as the real CLI, drops local sessions whose machine the server no longer has
+    awk 'FILENAME == ARGV[1] { a[$1] = 1; next } ($2 in a)' "$ST/assign" "$ST/local" >"$ST/local.tmp"
+    mv "$ST/local.tmp" "$ST/local"
     if [ ! -s "$ST/assign" ]; then echo "[colab] No active sessions found on server."; exit 0; fi
     while read -r ep hw; do
       name=$(awk -v e="$ep" '$2 == e { print $1 }' "$ST/local"); [ -n "$name" ] || name='?'
@@ -48,7 +132,8 @@ case $cmd in
     if [ "${COLAB_CLI_ASSIGN_RETRIES:-3}" != 0 ]; then
       echo "fake colab: COLAB_CLI_ASSIGN_RETRIES is ${COLAB_CLI_ASSIGN_RETRIES:-3}, not 0" >&2; exit 9
     fi
-    case $(mode new) in
+    m=$(mode "new.$gpu") || m=$(mode new)  # mode.new.GPU: for that GPU type only
+    case $m in
       400) echo "[colab] Backend rejected accelerator '$gpu'. You may not have quota or entitlement" >&2; exit 1 ;;
       orphan) /usr/bin/sleep 2; echo "gpu-orphan-$RANDOM $gpu $((now + 5))" >>"$ST/pending"
               echo "[colab] Allocation request for $gpu timed out." >&2; exit 1 ;;
@@ -61,11 +146,30 @@ case $cmd in
     [ ! -s "$ST/duringjob" ] || cat "$ST/duringjob" >>"$ST/assign"  # a runtime opened in the browser meanwhile
     echo "[colab] Session READY." ;;
   exec)
-    [ -n "$(ep_of "$sess")" ] || { echo "[colab] Session '$sess' not found." >&2; exit 1; }
+    need_session
     case ${file##*/} in
       ready.py)
         if once exec_cold; then echo "RuntimeError: Connection was lost." >&2; /usr/bin/sleep 400; exit 1; fi
-        mkdir -p "$R/content/odia/parts"; echo odia-job-ready ;;
+        mkdir -p "$R/content/odia/parts"
+        echo odia-job-ready
+        for e in "${envs[@]}"; do  # colab_train_job.sh: the watchdog
+          case $e in
+            ODIA_RELEASE_IN_S=*)
+              if [ "$(mode watchdog)" = none ]; then
+                echo "watchdog NOT RUNNING; it releases the machine at 12:00:00 UTC"
+              else
+                echo "$((now + ${e#*=})) $(ep_of "$sess")" >"$ST/watchdog"
+                echo "watchdog 4242; it releases the machine at 12:00:00 UTC"
+              fi ;;
+          esac
+        done ;;
+      release.py)
+        if [ -s "$ST/watchdog" ]; then
+          read -r at wep <"$ST/watchdog"
+          echo "$now $wep" >"$ST/watchdog"
+        fi
+        echo "12:00:00 UTC watchdog 4242 started"
+        echo odia-release-requested ;;
       join.py)
         n=0; : >"$R/content/odia/upload.tar"
         for p in "$R"/content/odia/parts/upload.tar.part*; do
@@ -97,16 +201,32 @@ case $cmd in
           fail) job; echo "SystemExit: models failed: m2" >&2; exit 1 ;;
           *) echo "progress 1"; job ;;
         esac ;;
+      colab_train.py)
+        for e in "${envs[@]}"; do echo "${e#*=}" >"$ST/env.${e%%=*}"; done
+        out=$(sed -n 's/.*"out_dir": *"\([^"]*\)".*/\1/p' "$R/content/odia/infer_config.json")
+        mkdir -p "$R$out"
+        case $(mode exec) in
+          lost) touch "$ST/busy"; ( train_run "$R$out" "$out"; rm -f "$ST/busy" ) >/dev/null 2>&1 &
+                /usr/bin/sleep 2; echo "RuntimeError: Connection was lost." >&2; exit 1 ;;
+          hang) while :; do /usr/bin/sleep 1; done ;;  # a cell that never ends and never ends its process
+        esac
+        train_run "$R$out" "$out"
+        rc=$?
+        case $rc in
+          0) ;;
+          124) echo "RuntimeError: Kernel died." >&2; exit 1 ;;
+          *) echo "SystemExit: colab_train.py failed: loss is nan at step 3" >&2; exit 1 ;;
+        esac ;;
       *) echo "unknown cell" >&2; exit 1 ;;
     esac ;;
   upload)
-    [ -n "$(ep_of "$sess")" ] || { echo "[colab] Session '$sess' not found." >&2; exit 1; }
+    need_session
     if once upload_fail; then echo "[colab] Upload failed: timed out" >&2; exit 1; fi
     dst="$R/${pos[1]#/}"
     [ -d "$(dirname "$dst")" ] || { echo "[colab] Upload failed: 500" >&2; exit 1; }
     cp "${pos[0]}" "$dst" && echo "[colab] Uploaded ${pos[0]} to ${pos[1]}" ;;
   download)
-    [ -n "$(ep_of "$sess")" ] || { echo "[colab] Session '$sess' not found." >&2; exit 1; }
+    need_session
     src="$R/${pos[0]#/}"
     [ -f "$src" ] || { echo "[colab] Download failed: File or directory not found: ${pos[0]}"; exit 1; }
     case $(mode download) in
@@ -126,7 +246,7 @@ case $cmd in
       [ -n "$ep" ] || { echo "[colab] Session '$sess' not found." >&2; exit 1; }
     fi
     echo "[colab] Stopping session '$sess'..."
-    awk -v e="$ep" '$1 != e' "$ST/assign" >"$ST/assign.tmp"; mv "$ST/assign.tmp" "$ST/assign"
+    drop "$ep"
     awk -v e="$ep" '$2 != e' "$ST/local" >"$ST/local.tmp"; mv "$ST/local.tmp" "$ST/local"
     echo "[colab] Session terminated." ;;
   *) echo "fake colab: unknown command $cmd" >&2; exit 2 ;;

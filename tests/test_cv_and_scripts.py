@@ -1,5 +1,6 @@
 import ast
 import csv
+import hashlib
 import json
 import os
 import runpy
@@ -213,17 +214,26 @@ def test_colab_infer_strips_control_tokens_the_tokenizer_keeps():
 
 
 def test_every_colab_config_has_a_run_folder_unique_labels_and_num_beams():
-    # colab_infer_job.sh downloads from out_dir into results/<run>/, score.py matches models by label, and every model
-    # must decode the same way, so each config pins num_beams.
+    # The job scripts download from out_dir into results/<run>/, score.py matches models by label, and every model
+    # must decode the same way, so each config pins num_beams. Inference configs list "models"; training configs
+    # (colab_train.py) name their own model "label" and list "baselines", each with max_new_tokens of its own: 448
+    # decoder positions minus its prompt (at most 447, for a prompt of <|startoftranscript|> alone).
     configs = sorted((SCRIPTS.parent / "configs").glob("*.json"))
     assert configs
     prefix = "/content/odia/out/"
     for path in configs:
         cfg = json.loads(path.read_text(encoding="utf-8"))
         assert cfg["out_dir"].startswith(prefix) and len(cfg["out_dir"]) > len(prefix), path
-        labels = [m["label"] for m in cfg["models"]]
+        if "models" in cfg:
+            models, labels = cfg["models"], []
+        else:
+            models, labels = cfg.get("baselines", []), [cfg["label"]]
+            assert cfg.get("max_new_tokens", 445) <= 445, path
+            for m in models:
+                assert 0 < m["generate"]["max_new_tokens"] <= 447, (path, m["label"])
+        labels += [m["label"] for m in models]
         assert len(labels) == len(set(labels)), path
-        for m in cfg["models"]:
+        for m in models:
             assert m["name"], (path, m["label"])
             assert "num_beams" in m.get("generate", {}), (path, m["label"])
 
@@ -241,7 +251,7 @@ def test_colab_job_script_has_lf_endings_and_parses():
 @needs_bash
 @pytest.mark.parametrize("args, code, message", [
     ([], 2, "bash -l scripts/colab_infer_job.sh SUBSET CONFIG [GPU] [SESSION] [MAX_MINUTES]"),
-    (["cv27-test-50", "configs/zero-shot-cv27-test-50.json", "H100"], 2, "GPU must be T4, L4 or A100"),
+    (["cv27-test-50", "configs/zero-shot-cv27-test-50.json", "H100"], 2, "GPU must be T4, L4, G4 or A100"),
     (["cv27-test-50", "configs/zero-shot-cv27-test-50.json", "T4", "bad name"], 2, "SESSION must be"),
     (["cv27-test-50", "configs/zero-shot-cv27-test-50.json", "T4", "odia-eval1", "4"], 2, "MAX_MINUTES must be"),
     (["../x", "configs/zero-shot-cv27-test-50.json"], 2, "SUBSET must be a folder name"),
@@ -265,4 +275,128 @@ def test_colab_job_refuses_a_bad_balance_floor(tmp_path, floor):
     result = subprocess.run(["bash", str(JOB), *args], capture_output=True, text=True, env=env, timeout=60)
     assert result.returncode == 2, result.stderr
     assert "ODIA_MIN_BALANCE must be a number" in result.stderr
+    assert not (tmp_path / ".cache").exists()
+
+
+# ---- scripts/colab_train.py and scripts/colab_train_job.sh ----
+
+TRAIN = SCRIPTS / "colab_train.py"
+TRAIN_JOB = SCRIPTS / "colab_train_job.sh"
+
+
+def train_module() -> dict:
+    # __name__ is not "__main__" under runpy.run_path, so main() does not run; torch is only imported inside the run.
+    return runpy.run_path(str(TRAIN))
+
+
+def test_colab_train_survives_colab_exec_env_prelude():
+    raw = TRAIN.read_bytes()
+    assert raw.isascii()
+    source = raw.decode("ascii")
+    names = {node.id for node in ast.walk(ast.parse(source)) if isinstance(node, ast.Name)}
+    assert "__file__" not in names
+    prelude = ("import os\nos.environ['ODIA_INFER_CONFIG'] = '/content/odia/infer_config.json'\n"
+               "os.environ['ODIA_MAX_SECONDS'] = '600'\n")
+    compile(prelude + source, "<colab exec cell>", "exec")
+
+
+def test_colab_train_labels_fill_at_most_the_448_decoder_positions_and_are_never_cut():
+    label_ids = train_module()["label_ids"]
+    dec, tgt = label_ids([7, 8])
+    assert dec == [50258, 50359, 50363, 7, 8]  # <|startoftranscript|><|transcribe|><|notimestamps|> text
+    assert tgt == [-100, -100, 7, 8, 50257]    # no loss on the prompt; the text, then <|endoftext|>
+    dec, tgt = label_ids(list(range(445)))
+    assert len(dec) == len(tgt) == 448
+    with pytest.raises(ValueError, match="does not fit"):
+        label_ids(list(range(446)))
+
+
+def test_colab_train_and_make_train_set_make_the_same_label_text():
+    # make_train_set.py counts the tokens of the text that colab_train.py trains on: the two must agree
+    ours = train_module()["label_text"]
+    theirs = runpy.run_path(str(SCRIPTS / "make_train_set.py"))["label_text"]
+    for text in ["  ଆଜି  ଭଲ \n", "ଡ଼ି", "a\tb\r\nc", QUOTED, ""]:
+        assert ours(text) == theirs(text)
+    assert ours(" ଆଜି \t ଭଲ ") == "ଆଜି ଭଲ"
+
+
+def test_colab_train_learning_rate_warms_up_then_decays_to_zero():
+    lr_at = train_module()["lr_at"]
+    assert lr_at(1, 1e-5, 10, 100) == pytest.approx(1e-6)
+    assert lr_at(10, 1e-5, 10, 100) == pytest.approx(1e-5)
+    assert lr_at(55, 1e-5, 10, 100) == pytest.approx(5e-6)
+    assert lr_at(100, 1e-5, 10, 100) == 0.0
+    assert lr_at(1, 1e-5, 0, 100) == pytest.approx(1e-5 * 99 / 100)
+
+
+def test_colab_train_edit_distance_and_word_error_rate():
+    g = train_module()
+    assert g["edit_distance"]("kitten", "sitting") == 3
+    assert g["edit_distance"]([], ["a"]) == 1
+    result = g["word_error_rate"]([("a b c", "a x c"), ("d", "")], lambda s: s)
+    assert result == {"wer": 0.5, "ref_words": 4, "word_errors": 2, "clips": 2}
+
+
+def test_colab_train_picks_the_smallest_batch_near_the_fastest_that_fits_in_memory():
+    choose = train_module()["choose_batch"]
+    sweep = [{"batch": 16, "clips_per_s": 50.0, "mem_share": 0.3}, {"batch": 32, "clips_per_s": 58.0, "mem_share": 0.5},
+             {"batch": 64, "clips_per_s": 60.0, "mem_share": 0.9}, {"batch": 96, "error": "out of memory"}]
+    assert choose(sweep, 0.9, 0.85) == 32  # 16 is under 90 % of the fastest; 64 is fastest but over 85 % of memory
+    assert choose(sweep, 0.8, 0.85) == 16
+    assert choose(sweep[3:], 0.9, 0.85) is None
+
+
+def test_colab_train_dev_evaluations_and_steps_that_fit():
+    g = train_module()
+    assert g["eval_points_for"](100, 500, 0.5, 10) == [10, 50, 100, 150, 200, 250, 300, 350, 400, 450, 500]
+    assert g["eval_points_for"](3, 4, 0.5, 10) == [2, 4]
+    assert g["steps_that_fit"](1000, 1.0, 0.0, 100, 0.0, 1800) == 1000
+    assert g["steps_that_fit"](1000, 1.0, 20.0, 20, 0.0, 1800) == 490  # each step also carries 1 s of dev transcription
+    assert g["steps_that_fit"](100, 1.0, 200.0, 100, 0.0, 1800) == 0
+
+
+def test_colab_train_splits_a_file_into_parts_listed_with_their_sha256(tmp_path):
+    g = train_module()
+    data = os.urandom(2500)
+    path = tmp_path / "model.tar"
+    path.write_bytes(data)
+    parts = g["split_into_parts"](path, 1000)
+    assert [name for _, name in parts] == ["model.tar.part000", "model.tar.part001", "model.tar.part002"]
+    assert not path.exists()
+    assert b"".join((tmp_path / name).read_bytes() for _, name in parts) == data
+    g["write_sha256_list"](tmp_path / "outputs.sha256", parts)
+    for line in (tmp_path / "outputs.sha256").read_text(encoding="utf-8").splitlines():
+        sha, name = line.split("  ")
+        assert hashlib.sha256((tmp_path / name).read_bytes()).hexdigest() == sha
+    assert not (tmp_path / "outputs.sha256.tmp").exists()
+
+
+@needs_bash
+def test_colab_train_job_script_has_lf_endings_and_parses():
+    assert b"\r" not in TRAIN_JOB.read_bytes()
+    subprocess.run(["bash", "-n", str(TRAIN_JOB)], check=True)
+
+
+@needs_bash
+@pytest.mark.parametrize("args, env, code, message", [
+    ([], {}, 2, "bash -l scripts/colab_train_job.sh BUNDLE CONFIG GPUS SESSION [MAX_MINUTES]"),
+    (["train-a1", "configs/train-a1.json", "H100", "odia-train"], {}, 2, "GPUS must be a comma-separated list"),
+    (["train-a1", "configs/train-a1.json", "odia-train", "G4"], {}, 2, "GPUS must be a comma-separated list"),
+    (["train-a1", "configs/train-a1.json", "G4,,L4", "odia-train"], {}, 2, "GPUS must be a comma-separated list"),
+    (["train-a1", "configs/train-a1.json", "G4", "bad name"], {}, 2, "SESSION must be"),
+    (["train-a1", "configs/train-a1.json", "G4", "odia-train", "4"], {}, 2, "MAX_MINUTES must be"),
+    (["../x", "configs/train-a1.json", "G4", "odia-train"], {}, 2, "BUNDLE must be a folder name"),
+    (["train-a1", "configs/train-a1.json", "G4", "odia-train"], {"ODIA_TRIES": "0"}, 2, "ODIA_TRIES must be"),
+    (["train-a1", "configs/train-a1.json", "G4", "odia-train"], {"ODIA_MIN_BALANCE": "ten"}, 2,
+     "ODIA_MIN_BALANCE must be a number"),
+    (["train-a1", "configs/train-a1.json", "G4", "odia-train"], {"ODIA_TEST_SELF_RELEASE": "yes"}, 2,
+     "ODIA_TEST_SELF_RELEASE must be 0 or 1"),
+    (["no-such-bundle", "configs/train-a1.json", "G4", "odia-train"], {}, 1, "run scripts/make_train_set.py first"),
+])
+def test_colab_train_job_refuses_bad_arguments_before_any_colab_call(tmp_path, args, env, code, message):
+    # as for colab_infer_job.sh: HOME is an empty folder, and the lock file under HOME/.cache comes after every check
+    env = {**os.environ, "HOME": str(tmp_path), "PATH": "/usr/bin:/bin", **env}
+    result = subprocess.run(["bash", str(TRAIN_JOB), *args], capture_output=True, text=True, env=env, timeout=60)
+    assert result.returncode == code, result.stderr
+    assert message in result.stderr
     assert not (tmp_path / ".cache").exists()

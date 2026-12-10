@@ -22,7 +22,7 @@ run prune mode.exec=prune
 run samename "prelocal=odia-t1 gpu-x" "pre=gpu-x T4"
 run leftover "prelocal=old-job gpu-old" "pre=gpu-old T4"
 run lowbal balance=50.5
-run lowbal2 balance=50.72
+run lowbal2 balance=50.84
 run floor env.ODIA_MIN_BALANCE=20 balance=30
 run browser "pre=gpu-browser T4"
 run browser2 "pre=gpu-browser T4" mode.new=orphan
@@ -104,7 +104,7 @@ check leftover 0 'gpu-old T4;'
 extra leftover 'grep -qF "note: sessions made with colab new are running: [old-job]." job.log' "a leftover session is reported"
 check lowbal 1
 check lowbal2 1
-extra lowbal2 'grep -qF "is below 50.74 (50 + 1.2 units/h for 5 + 30 + 2 min)" job.log' "the upload parts count in the reserve"
+extra lowbal2 'grep -qF "is below 50.86 (50 + 1.4 units/h for 5 + 30 + 2 min)" job.log' "the upload parts count in the reserve"
 check floor 0
 check browser 0 'gpu-browser T4;'
 check browser2 1 'gpu-browser T4;'

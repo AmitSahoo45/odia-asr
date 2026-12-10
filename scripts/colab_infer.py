@@ -16,7 +16,7 @@ The config path comes from --config, else $ODIA_INFER_CONFIG, else /content/odia
   "work_dir": "/content/odia/data",
   "out_dir": "/content/odia/out/zero-shot",   must not already hold a predictions.csv: one folder per run
   "batch_size": 16,
-  "max_new_tokens": 400,                       at most 444: Whisper allows 448 tokens including a 4-token prompt
+  "max_new_tokens": 444,                       448 decoder positions minus the prompt (3 or 4 tokens; per model below)
   "models": [
     {"label": "whisper-small-zero-shot", "name": "openai/whisper-small", "revision": "COMMIT",
      "generate": {"task": "transcribe", "num_beams": 1}},
@@ -37,7 +37,9 @@ after loading. If work_dir holds fetch.json after unpacking (scripts/make_fetch_
 clips that clips.csv names are downloaded on the machine first: from a remote zip by HTTP Range requests, or from
 parquet files; sizes, CRC-32s and sha256s in fetch.json must match, or the run stops.
 
-"generate" holds extra arguments for model.generate. Always set num_beams, so that every model decodes the same way.
+"generate" holds extra arguments for model.generate. Always set num_beams, so that every model decodes the same way,
+and max_new_tokens: 448 decoder positions minus that model's prompt (444 for stock Whisper with a language or task
+token, 445 for a forced 3-token prompt, 447 for a prompt of <|startoftranscript|> alone), so no output is cut short.
 Pass "task" or "language" only to stock Whisper: transformers applies a checkpoint's own forced_decoder_ids only when
 neither is passed, and passing one that its generation config has no map for raises ValueError. Some checkpoints turn
 the decoding cache off in their config (auro/whisper-cli-small-or does): pass "use_cache": true for those. Whisper has
@@ -414,7 +416,7 @@ def transcribe() -> None:
     batch_size = int(cfg.get("batch_size", 16))
     for spec in cfg["models"]:
         label = spec.get("label", spec["name"])
-        gen = {"max_new_tokens": int(cfg.get("max_new_tokens", 400)), **spec.get("generate", {})}
+        gen = {"max_new_tokens": int(cfg.get("max_new_tokens", 444)), **spec.get("generate", {})}
         record = {"label": label, "name": spec["name"], "generate": gen}
         model = None
         try:

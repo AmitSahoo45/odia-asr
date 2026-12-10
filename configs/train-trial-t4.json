@@ -1,0 +1,28 @@
+{
+  "upload_tar": "/content/odia/upload.tar",
+  "out_dir": "/content/odia/out/train-trial-1",
+  "label": "whisper-tiny-odia-trial",
+  "base_model": "openai/whisper-tiny",
+  "base_revision": "169d4a4341b33bc18d8881c4b69c2e104e1cc0af",
+  "epochs": 0.3,
+  "batch_candidates": [4, 8],
+  "first_eval_step": 5,
+  "measure_steps": 10,
+  "eval_every_epochs": 0.5,
+  "snapshot_every_minutes": 0.5,
+  "dev_spring_clips": 8,
+  "spring_train_limit": 200,
+  "test_limit": 3,
+  "eval_batch_size": 16,
+  "test_batch_size": 16,
+  "export_s": 20,
+  "test_fetch_s": 40,
+  "per_run_s": 15,
+  "zip_fetch_s": 0,
+  "baselines": [
+    {"label": "auro-whisper-cli-small-or", "name": "auro/whisper-cli-small-or",
+     "revision": "ee8ebcd0fe4ddeb9555dd7eb4654ba28b3884591",
+     "generate": {"use_cache": true, "num_beams": 1, "max_new_tokens": 447},
+     "speed_factor": 1.0}
+  ]
+}

@@ -1,0 +1,29 @@
+{
+  "upload_tar": "/content/odia/upload.tar",
+  "out_dir": "/content/odia/out/whisper-small-odia-a1",
+  "label": "whisper-small-odia-a1",
+  "base_model": "openai/whisper-small",
+  "base_revision": "973afd24965f72e36ca33b3055d56a652f456b4d",
+  "epochs": 5,
+  "lr": 2e-5,
+  "warmup_fraction": 0.1,
+  "batch_candidates": [16, 32, 64],
+  "eval_every_epochs": 0.5,
+  "snapshot_every_minutes": 30,
+  "dev_spring_clips": 150,
+  "baselines": [
+    {"label": "auro-whisper-cli-small-or", "name": "auro/whisper-cli-small-or",
+     "revision": "ee8ebcd0fe4ddeb9555dd7eb4654ba28b3884591",
+     "generate": {"use_cache": true, "num_beams": 1, "max_new_tokens": 447},
+     "speed_factor": 1.0},
+    {"label": "indicwhisper-odia", "name": "AI4Bharat IndicWhisper Odia (odia_models.zip, whisper-medium-or_alldata_multigpu)",
+     "zip": {"url": "https://indicwhisper.objectstore.e2enetworks.net/odia_models.zip", "size": 1411358840,
+             "files": [["odia_models/whisper-medium-or_alldata_multigpu/config.json", "config.json", 1436131951],
+                       ["odia_models/whisper-medium-or_alldata_multigpu/generation_config.json", "generation_config.json", 2451813023],
+                       ["odia_models/whisper-medium-or_alldata_multigpu/pytorch_model.bin", "pytorch_model.bin", 2621861076]]},
+     "processor": "openai/whisper-medium", "processor_revision": "abdf7c39ab9d0397620ccaea8974cc764cd0953e",
+     "generation_config": {"forced_decoder_ids": [[1, 50359], [2, 50363]], "task": null, "language": null},
+     "generate": {"use_cache": true, "num_beams": 1, "max_new_tokens": 445},
+     "speed_factor": 2.5}
+  ]
+}

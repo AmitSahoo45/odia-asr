@@ -1,0 +1,5 @@
+{
+  "upload_tar": "/content/odia/upload.tar",
+  "out_dir": "/content/odia/out/tt-run",
+  "label": "fake-train"
+}
