@@ -19,7 +19,9 @@ Steps:
     same rules.
  4. Batch size: the smallest of batch_candidates whose training speed (forward and backward, clips per second) is at
     least batch_threshold of the fastest one, measured on the GPU first (the weights do not change), and whose peak
-    memory, with AdamW's state added, stays under batch_mem_share of the GPU's.
+    memory, with AdamW's state added, stays under batch_mem_share of the GPU's. With effective_batch set, each
+    optimizer step takes effective_batch clips whatever the batch size: the gradients of effective_batch / batch
+    size batches are added up first (every candidate must divide it). Otherwise grad_accum batches make a step.
  5. Fine-tune all weights for `epochs` epochs. Decoder input <|startoftranscript|><|transcribe|><|notimestamps|> +
     text, targets text + <|endoftext|>; no language token, and no loss on the two prompt tokens. Text: NFC, whitespace
     runs as one space, no leading space (for Odia a leading space is token 220, which generate suppresses as the first
@@ -44,8 +46,11 @@ Steps:
 
 Config (JSON; path from --config, else $ODIA_INFER_CONFIG, else /content/odia/infer_config.json): the keys of DEFAULTS
 below, plus "upload_tar" and "out_dir" (/content/odia/out/RUN), "label" (the model's name in predictions.csv) and
-"base_revision". If $ODIA_MAX_SECONDS is set, the process ends itself with exit code 124 after that many seconds, and
-the plan keeps the whole run inside that time less 2 minutes.
+"base_revision". The model to start from is base_model on the Hugging Face Hub, or, with base_zip (a colab_infer.py
+zip spec), files fetched from a remote zip while the audio is read; base_model then only names it, and "processor"
+names the Hub repo of its feature extractor and tokenizer. "limit_minutes" and "reserve_minutes" are for
+colab_train_job.sh, which turns them into $ODIA_MAX_SECONDS. If $ODIA_MAX_SECONDS is set, the process ends itself with
+exit code 124 after that many seconds, and the plan keeps the whole run inside that time less 2 minutes.
 
 Writes in out_dir: log.txt; run_info.json; predictions.csv (header first, then the rows of every test set for every
 model); predictions-SUBSET.csv (our model) and predictions-baselines-SUBSET.csv; train_log.csv; dev_predictions.csv;
@@ -79,6 +84,7 @@ from pathlib import Path
 
 DEFAULT_CONFIG = "/content/odia/infer_config.json"
 PREFETCH_DIR = "/content/odia/prefetch"  # where colab_train_job.sh has the SPRING-INX files fetched during the upload
+BASE_DIR = Path("/content/odia/models/base")  # the starting checkpoint, when it comes from base_zip
 SAMPLE_RATE = 16000
 SOT, TRANSCRIBE, NOTIMESTAMPS, EOT = 50258, 50359, 50363, 50257
 PROMPT = [SOT, TRANSCRIBE, NOTIMESTAMPS]
@@ -94,11 +100,15 @@ DEFAULTS = {
     "label": "whisper-small-odia",
     "base_model": "openai/whisper-small",
     "base_revision": None,
+    "base_zip": None,  # {"url", "size", "files"}: the starting checkpoint from a remote zip, not from the Hub
+    "processor": None,  # Hub repo of the feature extractor and tokenizer (default: base_model)
+    "processor_revision": None,
     "epochs": 5,
     "batch_candidates": [16, 32, 64],  # at most 64: with 96, 5 epochs are too few steps for a language new to Whisper
     "batch_threshold": 0.9,  # the smallest batch whose clips/s reach this share of the fastest candidate's
     "batch_mem_share": 0.85,  # and whose sweep peak memory plus AdamW state stays under this share of the GPU
-    "grad_accum": 1,
+    "effective_batch": None,  # clips per optimizer step, whatever the batch size (gradient accumulation)
+    "grad_accum": 1,  # batches per optimizer step when effective_batch is not set
     "lr": 2e-5,
     "warmup_fraction": 0.1,
     "weight_decay": 0.0,
@@ -198,6 +208,16 @@ def choose_batch(results, threshold: float, mem_share: float):
     if fits:
         return min(fits)
     return min(ok, key=lambda r: r["mem_share"])["batch"]
+
+
+def accumulation(batch: int, effective_batch, grad_accum: int) -> int:
+    """Batches per optimizer step: effective_batch / batch if effective_batch is set (batch must divide it), else
+    grad_accum."""
+    if effective_batch is None:
+        return int(grad_accum)
+    if batch < 1 or int(effective_batch) % batch:
+        raise ValueError(f"a batch of {batch} does not divide effective_batch {effective_batch}")
+    return int(effective_batch) // batch
 
 
 def eval_points_for(steps_per_epoch: int, total: int, every_epochs: float, first: int) -> list:
@@ -397,6 +417,18 @@ def run(cfg, work_dir, out_dir, log, info, save_info, t_start, end_by) -> None:
     for spec in cfg["baselines"]:
         if int(spec.get("generate", {}).get("max_new_tokens", 0)) < 1:
             raise SystemExit(f"baseline {spec.get('label')}: give generate.max_new_tokens (448 minus its prompt)")
+    for b in cfg["batch_candidates"]:
+        accumulation(int(b), cfg["effective_batch"], cfg["grad_accum"])  # a config error stops the run here
+    base_fetch = None
+    if cfg["base_zip"]:  # the starting checkpoint: fetched in a thread while the audio is read
+        if not cfg["processor"]:
+            raise SystemExit("base_zip needs processor: the zip holds no feature extractor or tokenizer")
+        from concurrent.futures import ThreadPoolExecutor as FetchPool
+
+        pool = FetchPool(max_workers=1, thread_name_prefix="base-fetch")
+        base_fetch = pool.submit(ci.fetch_zip_files, cfg["base_zip"], BASE_DIR, log)
+        pool.shutdown(wait=False)  # the fetch runs on; nothing else goes to this pool
+        log(f"fetching {cfg['base_model']} from {cfg['base_zip']['url']} into {BASE_DIR} while the audio is read")
 
     # test sets: their audio length, for planning
     test_audio = {}
@@ -523,7 +555,10 @@ def run(cfg, work_dir, out_dir, log, info, save_info, t_start, end_by) -> None:
     eval_bs, test_bs = auto_batch(cfg["eval_batch_size"]), auto_batch(cfg["test_batch_size"])
     loader_threads = max(2, min(8, cpus // 2)) if cfg["loader_threads"] == "auto" else int(cfg["loader_threads"])
 
-    processor = WhisperProcessor.from_pretrained(cfg["base_model"], revision=cfg["base_revision"])
+    if cfg["processor"]:
+        processor = WhisperProcessor.from_pretrained(cfg["processor"], revision=cfg["processor_revision"])
+    else:
+        processor = WhisperProcessor.from_pretrained(cfg["base_model"], revision=cfg["base_revision"])
     tok = processor.tokenizer
     for token, want in (("<|startoftranscript|>", SOT), ("<|transcribe|>", TRANSCRIBE),
                         ("<|notimestamps|>", NOTIMESTAMPS), ("<|endoftext|>", EOT)):
@@ -604,7 +639,16 @@ def run(cfg, work_dir, out_dir, log, info, save_info, t_start, end_by) -> None:
     del items, spring_valid
 
     # -- model
-    model = WhisperForConditionalGeneration.from_pretrained(cfg["base_model"], revision=cfg["base_revision"])
+    if base_fetch is not None:
+        t0 = time.time()
+        info["base_fetch"] = base_fetch.result()  # raises what the fetch raised
+        info["base_fetch"]["waited_s"] = round(time.time() - t0, 1)
+        save_info()
+        log(f"{cfg['base_model']}: {info['base_fetch']['files']} files fetched in {info['base_fetch']['seconds']} s "
+            f"(waited {info['base_fetch']['waited_s']} s for them here)")
+        model = WhisperForConditionalGeneration.from_pretrained(str(BASE_DIR))
+    else:
+        model = WhisperForConditionalGeneration.from_pretrained(cfg["base_model"], revision=cfg["base_revision"])
     model.float()  # float32 weights for AdamW, whatever dtype the checkpoint was saved in
     if getattr(model.config, "forced_decoder_ids", None) is not None:
         model.config.forced_decoder_ids = None  # generate must take the prompt from the generation config
@@ -768,7 +812,7 @@ def run(cfg, work_dir, out_dir, log, info, save_info, t_start, end_by) -> None:
     bs = choose_batch(sweep, float(cfg["batch_threshold"]), float(cfg["batch_mem_share"]))
     if bs is None:
         raise SystemExit(f"no batch size works: {sweep}")
-    accum = int(cfg["grad_accum"])
+    accum = accumulation(bs, cfg["effective_batch"], cfg["grad_accum"])
     info["batch_sweep"] = sweep
 
     # -- 5. the plan, in epochs
@@ -786,7 +830,8 @@ def run(cfg, work_dir, out_dir, log, info, save_info, t_start, end_by) -> None:
             "snapshot_every_minutes": float(cfg["snapshot_every_minutes"])}
     info["plan"], info["evals"], info["snapshots"] = plan, [], []
     save_info()
-    log(f"plan: batch {bs} (the smallest within {cfg['batch_threshold']:.0%} of the fastest in the sweep), "
+    log(f"plan: batch {bs}{f' x {accum} accumulated' if accum > 1 else ''} (the smallest within "
+        f"{cfg['batch_threshold']:.0%} of the fastest in the sweep), "
         f"peak learning rate {cfg['lr']:g}, warm-up {warmup} steps ({cfg['warmup_fraction']:.0%}), {epochs:g} epochs "
         f"= {total} steps of {bs * accum} clips; dev transcription at step {first_eval} and every "
         f"{cfg['eval_every_epochs']:g} epoch; snapshots every {cfg['snapshot_every_minutes']:g} min")

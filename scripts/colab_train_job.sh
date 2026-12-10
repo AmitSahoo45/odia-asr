@@ -9,10 +9,12 @@
 # the outputs go to results/RUN/, and everything this script prints also goes to results/RUN/job.log. Files of an
 # earlier failed run of the same RUN are first moved to results/RUN/earlier-DATE-TIME/.
 #
-# Time limit, counted from the moment the machine is assigned: 6 h on a G4 or an A100, 10 h on an L4, 30 min on a T4.
-# MAX_MINUTES (5 to 600) can only shorten it, and so can the balance (below). Three things enforce it:
+# Time limit, counted from the moment the machine is assigned: 6 h on a G4 or an A100, 10 h on an L4, 30 min on a T4,
+# unless CONFIG's "limit_minutes" sets others (whole minutes from 5 to 960 per GPU type, e.g. {"G4": 480, "L4": 960}).
+# MAX_MINUTES (5 to 960) can only shorten it, and so can the balance (below). Three things enforce it:
 #  - colab_train.py plans its run to end 15 minutes before the limit (7 on a T4 with the self-release test, else 5),
-#    the time the downloads need; it shortens training if it must, and ends its own process 2 minutes after that;
+#    the time the downloads need, or CONFIG's "reserve_minutes" (5 to 120) before it; it shortens training if it must,
+#    and ends its own process 2 minutes after that;
 #  - on the laptop, a timer ends this script 90 s before the limit, and the EXIT trap stops the machine;
 #  - on the machine, a watchdog process that the first cell starts releases the machine 30 s before the limit with the
 #    request google.colab.runtime.unassign() sends (POST http://$TBE_RUNTIME_ADDR/unassign), even if the laptop is
@@ -21,7 +23,8 @@
 # Balance: a GPU type is tried only if the balance covers ODIA_MIN_BALANCE (default 50) plus the GPU's hourly rate
 # (rate_of below) for the time limit and 1 minute per upload part, plus the account's current usage rate for the time
 # limit. Once the machine runs, the limit is moved earlier if the rate colab usage shows would take the balance below
-# the floor; the balance is checked about every 10 minutes, and below the floor the job ends and stops the machine.
+# the floor. The balance is checked about every 3 minutes for the first 20 minutes of colab_train.py, then about every
+# 10 to 12 minutes (a snapshot copy delays a check), and below the floor the job ends and stops the machine.
 # While colab_train.py runs, each new snapshot it lists in out_dir/snapshot.sha256 is copied to results/RUN/snapshot/
 # (sha256 checked). At the end: log.txt, run_info.json, predictions.csv and every file listed in out_dir/outputs.sha256
 # (sha256 checked), and, if the run did not finish, its last snapshot.
@@ -49,7 +52,12 @@ rate_of() {  # compute units per hour: T4 rounded up from colab usage, L4, A100 
     *) return 1 ;;
   esac
 }
+LIMITS=''  # the config's limit_minutes as "GPU=MINUTES ...", read below
 limit_of() {  # minutes from the assignment of the machine
+  local kv
+  for kv in $LIMITS; do
+    if [ "${kv%%=*}" = "$1" ]; then echo "${kv#*=}"; return 0; fi
+  done
   case $1 in
     T4) echo 30 ;;
     L4) echo 600 ;;
@@ -68,8 +76,8 @@ for g in "${GPU_LIST[@]}"; do
   rate_of "$g" >/dev/null || { echo "GPUS must be a comma-separated list of T4, L4, G4 and A100, not $GPUS" >&2; exit 2; }
 done
 if [ -n "$MAX_MINUTES" ] && { ! [[ $MAX_MINUTES =~ ^[1-9][0-9]{0,2}$ ]] || [ "$MAX_MINUTES" -lt 5 ] ||
-  [ "$MAX_MINUTES" -gt 600 ]; }; then
-  echo "MAX_MINUTES must be a whole number from 5 to 600, not $MAX_MINUTES" >&2
+  [ "$MAX_MINUTES" -gt 960 ]; }; then
+  echo "MAX_MINUTES must be a whole number from 5 to 960, not $MAX_MINUTES" >&2
   exit 2
 fi
 TRIES=${ODIA_TRIES:-2}
@@ -93,15 +101,27 @@ PARTS="data/subsets/$BUNDLE/upload.tar.part"
 size=$(stat -c %s "$TAR") || exit 1
 [ "$size" -le $((1024 * 1024 * 1024)) ] || { echo "$TAR is over 1 GiB: fetch such data on the machine" >&2; exit 1; }
 parts=$(((size + 16777215) / 16777216))  # 16 MiB parts; the balance checks allow 1 minute for each
-OUT=$(uv run python -c '
+CFG_OUT=$(uv run python -c '
 import json, sys
 cfg = json.load(open(sys.argv[1], encoding="utf-8"))
 if "models" in cfg:
     sys.exit("this is an inference config: run it with scripts/colab_infer_job.sh")
 if cfg.get("upload_tar") != "/content/odia/upload.tar":
     sys.exit("upload_tar must be /content/odia/upload.tar")
+limits = cfg.get("limit_minutes", {})
+if not isinstance(limits, dict) or any(
+        k not in ("T4", "L4", "G4", "A100") or type(v) is not int or not 5 <= v <= 960 for k, v in limits.items()):
+    sys.exit("limit_minutes must map T4, L4, G4 or A100 to whole minutes from 5 to 960")
+reserve = cfg.get("reserve_minutes")
+if reserve is not None and (type(reserve) is not int or not 5 <= reserve <= 120):
+    sys.exit("reserve_minutes must be whole minutes from 5 to 120")
 print(cfg["out_dir"])
+print(" ".join("%s=%d" % kv for kv in sorted(limits.items())))
+print("" if reserve is None else reserve)
 ' "$CONFIG") || { echo "cannot use $CONFIG (see above)" >&2; exit 1; }
+OUT=$(printf '%s\n' "$CFG_OUT" | sed -n 1p)
+LIMITS=$(printf '%s\n' "$CFG_OUT" | sed -n 2p)
+CFG_RESERVE=$(printf '%s\n' "$CFG_OUT" | sed -n 3p)
 RUN=${OUT#/content/odia/out/}
 if [ "$RUN" = "$OUT" ] || ! [[ $RUN =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
   echo "out_dir in $CONFIG must be /content/odia/out/RUN, RUN a folder name, not $OUT" >&2
@@ -748,7 +768,9 @@ if usage_now "$TMPD/usage.run"; then
     fi
   fi
 fi
-if [ "$LIMIT" -le 30 ]; then
+if [ -n "$CFG_RESERVE" ]; then
+  RESERVE=$CFG_RESERVE
+elif [ "$LIMIT" -le 30 ]; then
   RESERVE=$((SELF_RELEASE == 1 ? 7 : 5))
 else
   RESERVE=15

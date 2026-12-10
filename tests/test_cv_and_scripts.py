@@ -346,6 +346,15 @@ def test_colab_train_picks_the_smallest_batch_near_the_fastest_that_fits_in_memo
     assert choose(sweep[3:], 0.9, 0.85) is None
 
 
+def test_colab_train_accumulates_batches_up_to_the_effective_batch():
+    accumulation = train_module()["accumulation"]
+    assert [accumulation(b, 16, 1) for b in (2, 4, 8, 16)] == [8, 4, 2, 1]
+    assert accumulation(32, None, 1) == 1 and accumulation(8, None, 3) == 3  # without effective_batch: grad_accum
+    for batch in (3, 32, 0):
+        with pytest.raises(ValueError):
+            accumulation(batch, 16, 1)
+
+
 def test_colab_train_dev_evaluations_and_steps_that_fit():
     g = train_module()
     assert g["eval_points_for"](100, 500, 0.5, 10) == [10, 50, 100, 150, 200, 250, 300, 350, 400, 450, 500]
