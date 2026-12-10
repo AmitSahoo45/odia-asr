@@ -9,7 +9,8 @@
 # Files from an earlier failed run of the same RUN are first moved to results/RUN/earlier-DATE-TIME/.
 # It does not start if another job holds the lock, if a session named SESSION exists, or if the balance is below
 # ODIA_MIN_BALANCE (default 50) plus the cost of MAX_MINUTES + 30 minutes + 1 minute per upload part at the GPU's
-# hourly rate (T4 1.4, L4 2.0, G4 10.0, A100 6.7 units; the G4 figure is a third-party one).
+# hourly rate (T4 1.4, L4 2.0, G4 10.0, A100 6.7 units; all but the T4 figure are third-party ones, and Colab can
+# charge more: an L4 cost 2.73 in December 2026).
 # Its EXIT trap stops the machine whatever happens, then lists the sessions until the machine is gone. If colab new
 # fails or is cut short, it watches the session list for about 5 minutes and stops any new session with the job's
 # GPU; it never stops a session that was listed before the job. In case this script dies without its EXIT trap
@@ -29,7 +30,7 @@ CONFIG=$2
 GPU=${3:-T4}
 S=${4:-odia-job}
 MAX_MINUTES=${5:-60}
-case $GPU in  # compute units per hour, rounded up from colab usage (November and December 2026); G4: third-party
+case $GPU in  # compute units per hour: T4 rounded up from colab usage, L4, G4 and A100 from third-party measurements
   T4) RATE=1.4 ;;
   L4) RATE=2.0 ;;
   G4) RATE=10.0 ;;

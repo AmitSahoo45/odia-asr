@@ -40,8 +40,8 @@ CONFIG=$2
 GPUS=$3
 SBASE=$4
 MAX_MINUTES=${5:-}
-rate_of() {  # compute units per hour: T4, L4 and A100 rounded up from colab usage (November and December 2026); G4 is a
-  case $1 in   # third-party figure until colab usage shows the real one, which the job log records
+rate_of() {  # compute units per hour: T4 rounded up from colab usage, L4, A100 and G4 from third-party measurements.
+  case $1 in   # Colab can charge more (an L4 cost 2.73 in December 2026); the job log records each machine's rate.
     T4) echo 1.4 ;;
     L4) echo 2.0 ;;
     G4) echo 10.0 ;;
