@@ -102,3 +102,25 @@ def bootstrap_ci(
     lo = values[int((1 - level) / 2 * n_resamples)]
     hi = values[min(n_resamples - 1, int((1 + level) / 2 * n_resamples))]
     return lo, hi
+
+
+def bootstrap_ci_by_group(
+    scores: Sequence[ClipScore], groups: Sequence[str], metric=wer, n_resamples: int = 1000, seed: int = 0,
+    level: float = 0.95,
+) -> tuple[float, float]:
+    """Percentile bootstrap over groups (speakers): each resample draws as many groups as there are, with
+    replacement, and pools all clips of each group drawn. A clip whose group is "" is a group of its own."""
+    if len(scores) != len(groups):
+        raise ValueError("one group per clip")
+    clusters: dict[str, list[ClipScore]] = {}
+    for i, (s, g) in enumerate(zip(scores, groups)):
+        clusters.setdefault(g if g else f"\0clip {i}", []).append(s)
+    members = list(clusters.values())
+    rng = random.Random(seed)
+    k = len(members)
+    values = sorted(
+        metric([s for _ in range(k) for s in members[rng.randrange(k)]]) for _ in range(n_resamples)
+    )
+    lo = values[int((1 - level) / 2 * n_resamples)]
+    hi = values[min(n_resamples - 1, int((1 + level) / 2 * n_resamples))]
+    return lo, hi

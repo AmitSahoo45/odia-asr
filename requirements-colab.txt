@@ -1,5 +1,6 @@
 # Packages for the Colab machine (colab install -s NAME -r requirements-colab.txt).
 # Colab already ships torch; pip leaves packages that meet these bounds alone.
-transformers>=4.44
+# transformers: the version that every Colab run of this repo used (9 and 10 Dec 2026, with torch 2.14.1+cu130).
+transformers==5.24.1
 librosa>=0.10
 soundfile>=0.12

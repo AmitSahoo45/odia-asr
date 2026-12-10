@@ -1,6 +1,6 @@
 import pytest
 
-from odia_asr.scoring import bootstrap_ci, cer, score_clip, wer, wer_basic
+from odia_asr.scoring import bootstrap_ci, bootstrap_ci_by_group, cer, score_clip, wer, wer_basic
 
 
 def test_whisper_basic_normalizer_splits_words_at_vowel_signs_and_drops_bracketed_text():
@@ -56,3 +56,17 @@ def test_bootstrap_interval_is_reproducible_and_brackets_the_estimate():
     a = bootstrap_ci(scores, wer, n_resamples=200, seed=1)
     assert a == bootstrap_ci(scores, wer, n_resamples=200, seed=1)
     assert a[0] <= wer(scores) <= a[1]
+
+
+def test_speaker_bootstrap_resamples_whole_speakers():
+    scores = [score_clip("କ ଖ ଗ", "କ ଖ ଗ")] * 5 + [score_clip("କ ଖ ଗ", "କ ଘ ଗ")] * 5
+    # every clip its own speaker: the same draws as the clip bootstrap
+    assert bootstrap_ci_by_group(scores, [""] * 10, wer, 200, seed=1) == bootstrap_ci(scores, wer, 200, seed=1)
+    # one speaker: every resample holds all clips, so the interval is the estimate itself
+    lo, hi = bootstrap_ci_by_group(scores, ["a"] * 10, wer, 200, seed=1)
+    assert lo == hi == pytest.approx(wer(scores))
+    # two speakers, one right and one wrong: resamples hold 0, 1 or 2 copies of the wrong one
+    lo, hi = bootstrap_ci_by_group(scores, ["a"] * 5 + ["b"] * 5, wer, 200, seed=1)
+    assert (lo, hi) == (pytest.approx(0.0), pytest.approx(1 / 3))
+    with pytest.raises(ValueError):
+        bootstrap_ci_by_group(scores, ["a"], wer)
