@@ -71,7 +71,9 @@ train_run() {
   echo '{"outputs": []}' >"$o/run_info.json"
   for s in $(seq 1 "$steps"); do
     /usr/bin/sleep 1
-    if [ -n "$limit" ] && [ $(($(date +%s) - t0)) -ge "$limit" ]; then
+    # -gt, not -ge: the real process starts after the job reads the clock, so its timer fires after KILL_AT. Ending in
+    # the same fake second as KILL_AT would let the job's idle check find the machine idle and report 1, not 124.
+    if [ -n "$limit" ] && [ $(($(date +%s) - t0)) -gt "$limit" ]; then
       echo "00:00:02 (time limit: the process ends itself)" >>"$o/log.txt"
       return 124
     fi

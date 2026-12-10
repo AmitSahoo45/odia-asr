@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Tests scripts/colab_train_job.sh against the fake colab CLI (bin/colab, with its fake colab_train.py) in 18 scenarios,
-# run in parallel on a clock 10 times faster than the real one (bin/date): about 3 minutes, no Colab machine, no compute
-# units and no Python. Run it after every change to the job script, in WSL:
+# Tests scripts/colab_train_job.sh against the fake colab CLI (bin/colab, with its fake colab_train.py) in 19 scenarios,
+# run in parallel on a clock 10 times faster than the real one (bin/date; 4 times in the two self-release scenarios):
+# about 3 minutes, no Colab machine, no compute units and no Python. Run it after every change to the job script, in WSL:
 #   bash tests/fake_colab/run_train_all.sh
 # Prints PASS or FAIL per check and exits 1 if any failed. Each scenario's console.txt, report.txt, fake colab state
 # and repo copy (with results/tt-run/job.log) are in tests/fake_colab/work/w-NAME/ (not in git).
@@ -19,10 +19,12 @@ run tselfbroken env.ODIA_TEST_SELF_RELEASE=1 mode.watchdog=broken speed=4
 run tnowd mode.watchdog=none
 run tlost mode.exec=lost
 run tfail mode.train=fail
-run tslow mode.train=slow
+# on an L4 with a 35-minute limit the reserve is 15 minutes, as in a full run: after colab_train.py ends itself, the
+# downloads then have about 60 real seconds, not the 3 that a T4's 5-minute reserve leaves on the fast clock
+run tslow mode.train=slow -- t1 configs/tt.json L4 odia-t1 35
 run thang mode.exec=hang
 run tgpu balance=200 mode.new.G4=400 -- t1 configs/tt.json G4,A100 odia-t1
-run torphan balance=200 mode.new.G4=orphan -- t1 configs/tt.json G4,T4 odia-t1 15
+run torphan balance=200 mode.new.G4=orphan -- t1 configs/tt.json G4,T4 odia-t1 25
 run tlowbal -- t1 configs/tt.json G4,T4 odia-t1
 run tnobal balance=50.3
 run tdrain mode.train=drain steps=40

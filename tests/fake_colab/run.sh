@@ -2,7 +2,7 @@
 # run.sh NAME [key=value ...] [-- JOB ARGS]: runs scripts/colab_infer_job.sh (or, with job=train,
 # scripts/colab_train_job.sh) against the fake colab (bin/colab) in its own copy of the repo, work/w-NAME/repo, and
 # writes work/w-NAME/report.txt. JOB ARGS default to: t1 configs/t.json T4 odia-t1 5 (job=train: t1 configs/tt.json T4
-# odia-t1 15, results in results/tt-run instead of results/t1-run). Keys:
+# odia-t1 25, results in results/tt-run instead of results/t1-run). Keys:
 #   balance=N rate=N                   what colab usage shows (default 90.00 units, 1.18/hr while a machine runs)
 #   "pre=ENDPOINT GPU"                 a session that is running before the job (a browser runtime, say)
 #   "prelocal=NAME ENDPOINT"           a session name already in the colab CLI's local list
@@ -82,7 +82,10 @@ done
 [ $# -eq 0 ] || shift
 if [ "$job" = train ]; then
   script=scripts/colab_train_job.sh run=tt-run
-  [ $# -gt 0 ] || set -- t1 configs/tt.json T4 odia-t1 15
+  # 25 minutes, not less: the job does not start colab_train.py unless 5 minutes plus the reserve are left, and on the
+  # 10 times faster clock the upload of 2 parts by 19 scenarios at once on a Windows drive (WSL) has taken up to 47 s.
+  # 25 minutes leave 90 s for it.
+  [ $# -gt 0 ] || set -- t1 configs/tt.json T4 odia-t1 25
   [ -n "$speed" ] || speed=10
 else
   script=scripts/colab_infer_job.sh run=t1-run
