@@ -26,8 +26,9 @@ Whisper fine-tuning scripts call it with `--do_normalize_eval`), only for compar
 - WER = (substitutions + deletions + insertions) / reference words, summed over all clips of a test set.
 - CER = the same over Unicode code points of the normalised text, spaces included.
 - A reference that is empty after normalisation is an error, not a skipped clip.
-- `scripts/score.py` prints a first 95% bootstrap interval that resamples clips. Clips of one speaker are not
-  independent, so the analysis step should also resample by speaker.
+- `scripts/score.py` prints 95% bootstrap intervals that resample speakers (the manifest's `client_id`), each with all
+  their clips, because clips of one speaker are not independent. A clip without a speaker ID counts as a speaker of
+  its own, so a test set without speaker IDs resamples clips.
 
 ## Open: English words in mixed speech
 

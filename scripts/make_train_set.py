@@ -20,7 +20,7 @@ fits if its text has at most 445 tokens (the openai/whisper-small tokenizer at a
 colab_train.py makes it: NFC, whitespace runs as one space, no leading space). Training and dev clips that do not fit
 are left out, never cut short: Common Voice ones here, SPRING-INX ones (their audio is fetched on the machine) through
 spring.json's exclude_train and exclude_validation, with the reason. A SPRING-INX ID that is also in validation or test
-is left out of training too. Test clips are never left out: the test references that cannot fit (over 445, 444 and 447
+is left out of training too. Test clips are never left out: the test references that cannot fit (over 445, 444 and 446
 text tokens: the room after the prompts of our model and IndicWhisper, zero-shot Whisper-small and auro) are counted in
 bundle.json. SPRING-INX texts come from data/spring-inx-odia-r1/texts.csv (scripts/spring_texts.py).
 
@@ -53,8 +53,9 @@ WHISPER = "openai/whisper-small"
 WHISPER_REVISION = "973afd24965f72e36ca33b3055d56a652f456b4d"  # the revision colab_train.py fine-tunes
 MAX_POSITIONS = 448
 # Text tokens that fit after each prompt: ours and IndicWhisper (3 prompt tokens), zero-shot Whisper-small with a
-# detected language token (4), auro (1: it writes its own control tokens). The training rule uses "ours".
-TEXT_ROOM = {"ours": MAX_POSITIONS - 3, "zero_shot": MAX_POSITIONS - 4, "auro": MAX_POSITIONS - 1}
+# detected language token (4), auro (its prompt is <|startoftranscript|> alone, and the first of the 447 tokens it may
+# write is the <|notimestamps|> it writes itself: 446). The training rule uses "ours".
+TEXT_ROOM = {"ours": MAX_POSITIONS - 3, "zero_shot": MAX_POSITIONS - 4, "auro": MAX_POSITIONS - 2}
 MAX_TEXT_TOKENS = TEXT_ROOM["ours"]  # 445
 
 SPRING_REPO = "SPRINGLab/SPRING_INX_Odia_R1"

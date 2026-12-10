@@ -12,7 +12,10 @@ kathbath: Kathbath Odia test-unknown (AI4Bharat) from the Vistaar benchmark zip.
 spring: the SPRING-INX Odia R1 test split (SPRING Lab, IIT Madras) from Hugging Face at a fixed revision. Downloads its
   two parquet files (0.49 GB) to data/spring-inx-odia-r1/ unless they are there already, checks their sha256, and reads
   the text and each clip's length from them.
-Neither copy has speaker IDs, so client_id is empty.
+client_id: Kathbath's file names carry the speaker ("The speaker and gender information are present in the name of the
+  audio file", AI4Bharat's IndicSUPERB README), as <utterance>-<speaker>-<gender>.wav: test-unknown has 16 speaker
+  numbers, each with one gender letter. client_id is "kathbath-<speaker>", so score.py's intervals resample speakers.
+  The SPRING-INX copy has no speaker IDs, so its client_id is empty.
 """
 
 from __future__ import annotations
@@ -34,6 +37,7 @@ CLIP_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 
 KATHBATH_URL = "https://indicwhisper.objectstore.e2enetworks.net/vistaar_benchmarks/kathbath.zip"
 KATHBATH_DIR = "kathbath/odia/"
+KATHBATH_NAME = re.compile(r"\d+-(\d+)-[a-z]\.wav")  # <utterance>-<speaker>-<gender>.wav
 
 SPRING_REPO = "SPRINGLab/SPRING_INX_Odia_R1"
 SPRING_REVISION = "0aee5fd987bf1fc897629a82ce9c328600652999"
@@ -54,6 +58,12 @@ def colab_infer():
     return module
 
 
+def kathbath_speaker(clip: str) -> str:
+    """client_id for a Kathbath clip: "kathbath-<speaker>" from its file name, or "" if the name has another shape."""
+    m = KATHBATH_NAME.fullmatch(clip)
+    return f"kathbath-{m.group(1)}" if m else ""
+
+
 def kathbath(ci, url: str = KATHBATH_URL) -> tuple[list[dict], dict]:
     """Manifest rows and fetch.json for Kathbath Odia test-unknown, from the remote zip's file list and manifest."""
     raw = ci.HttpRangeFile(url, read_ahead=1 << 20)
@@ -70,7 +80,7 @@ def kathbath(ci, url: str = KATHBATH_URL) -> tuple[list[dict], dict]:
             raise SystemExit(f"{url}: manifest.json names {member}, which is not in the zip")
         clip = member.rsplit("/", 1)[-1]
         rows.append({"clip": clip, "sentence": entry["text"], "duration_s": f"{float(entry['duration']):.3f}",
-                     "client_id": "", "split": "test-unknown"})
+                     "client_id": kathbath_speaker(clip), "split": "test-unknown"})
         files.append([member, clip, infos[member].CRC])
     return rows, {"kind": "zip", "url": url, "size": raw.size, "files": files}
 

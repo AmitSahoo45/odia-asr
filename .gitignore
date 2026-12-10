@@ -61,6 +61,7 @@ dist/
 # Private project notes: kept on disk, never published
 /docs/odia-asr-handoff.md
 /docs/compute-log.md
+/docs/approach-b-plan.md
 
 # OS and editor files
 .DS_Store

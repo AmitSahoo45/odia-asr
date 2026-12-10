@@ -1,12 +1,14 @@
-"""Fetch the transcripts of SPRING-INX Odia R1 (Hugging Face copy, pinned revision) without the audio.
+"""Fetch the transcripts of SPRING-INX Odia R1 (Hugging Face copy, pinned revision), reading two columns of each file.
 
 Run in WSL from the repo root:
   uv run python scripts/spring_texts.py
 
-Reads only the utterance_id and text columns of the 20 train and 3 validation parquet files, by HTTP Range requests
-(a few MB in all; the audio column is never fetched), and the test split from its local copy in
+Reads only the utterance_id and text columns of the 20 train and 3 validation parquet files, by HTTP Range requests:
+one READ_AHEAD read per row group (491 of them), about 130 MB of the files' 9.5 GB, mostly the start of each row group's
+audio, which is never decoded. Reads the test split from its local copy in
 data/spring-inx-odia-r1/ (scripts/make_fetch_subset.py spring downloads it). Writes
-data/spring-inx-odia-r1/texts.csv (split, utterance_id, text) and checks that no utterance ID is in two splits.
+data/spring-inx-odia-r1/texts.csv (split, utterance_id, text). Stops if a split does not have the dataset card's number
+of rows; prints how many utterance IDs are in more than one split (make_train_set.py leaves such IDs out of training).
 Range reads cannot check a file's sha256; the revision in the URL pins the content instead.
 """
 

@@ -217,13 +217,17 @@ def test_kathbath_subset_end_to_end(tmp_path, server, ci):
     url, size, _ = serve(server, "/kathbath.zip", make_zip(members))
     rows, fetch = MFS["kathbath"](ci, url)
     assert [(r["clip"], r["sentence"], r["duration_s"], r["client_id"], r["split"]) for r in rows] == [
-        ("1-1-f.wav", "ଆଜି ଭଲ ।", "1.000", "", "test-unknown"), ("2-7-m.wav", "କ ଖ", "0.500", "", "test-unknown")]
+        ("1-1-f.wav", "ଆଜି ଭଲ ।", "1.000", "kathbath-1", "test-unknown"),
+        ("2-7-m.wav", "କ ଖ", "0.500", "kathbath-7", "test-unknown")]
+    assert [MFS["kathbath_speaker"](c) for c in ("844424931537866-594-f.wav", "x.wav", "1-2.wav", "1-2-f.m4a")] == [
+        "kathbath-594", "", "", ""]
     assert fetch["size"] == size and [f[:2] for f in fetch["files"]] == [
         ["kathbath/odia/wavs/1-1-f.wav", "1-1-f.wav"], ["kathbath/odia/wavs/2-7-m.wav", "2-7-m.wav"]]
     out = tmp_path / "subsets" / "kb"
     MFS["write_subset"](out, rows, fetch)
     with open(out / "manifest.csv", encoding="utf-8", newline="") as f:
-        assert [r["sentence"] for r in csv.DictReader(f)] == ["ଆଜି ଭଲ ।", "କ ଖ"]
+        assert [(r["sentence"], r["client_id"]) for r in csv.DictReader(f)] == [
+            ("ଆଜି ଭଲ ।", "kathbath-1"), ("କ ଖ", "kathbath-7")]
     clips = unpack_and_fetch(ci, out / "upload.tar", tmp_path / "machine")
     assert [(c["clip"], c["duration_s"]) for c in clips] == [("1-1-f.wav", "1.000"), ("2-7-m.wav", "0.500")]
     for member, data in odia.items():
