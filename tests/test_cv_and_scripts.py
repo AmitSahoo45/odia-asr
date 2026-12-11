@@ -300,6 +300,18 @@ def test_colab_train_survives_colab_exec_env_prelude():
     compile(prelude + source, "<colab exec cell>", "exec")
 
 
+def test_colab_snapshot_eval_survives_colab_exec_env_prelude():
+    # scripts/colab_snapshot_eval_job.sh sends colab_snapshot_eval.py with colab exec -f, as the train job does
+    raw = (SCRIPTS / "colab_snapshot_eval.py").read_bytes()
+    assert raw.isascii()
+    source = raw.decode("ascii")
+    names = {node.id for node in ast.walk(ast.parse(source)) if isinstance(node, ast.Name)}
+    assert "__file__" not in names
+    prelude = ("import os\nos.environ['ODIA_MAX_SECONDS'] = '600'\nos.environ['ODIA_SNAP_MODE'] = 'score'\n"
+               "os.environ['ODIA_SNAP_STEP'] = '7578'\n")
+    compile(prelude + source, "<colab exec cell>", "exec")
+
+
 def test_colab_train_labels_fill_at_most_the_448_decoder_positions_and_are_never_cut():
     label_ids = train_module()["label_ids"]
     dec, tgt = label_ids([7, 8])
