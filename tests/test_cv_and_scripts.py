@@ -421,3 +421,71 @@ def test_colab_train_job_refuses_bad_arguments_before_any_colab_call(tmp_path, a
     assert result.returncode == code, result.stderr
     assert message in result.stderr
     assert not (tmp_path / ".cache").exists()
+
+
+# ---- scripts/colab_snapshot_eval.py, snapshot_eval.py and colab_snapshot_eval_job.sh (mix mode) ----
+
+SNAP_JOB = SCRIPTS / "colab_snapshot_eval_job.sh"
+
+
+def test_fleurs_drop_reason_filters_digits_latin_length_and_tokens():
+    g = runpy.run_path(str(SCRIPTS / "colab_snapshot_eval.py"))
+    from odia_asr.normalize import normalize
+    reason = g["fleurs_drop_reason"]
+    assert reason("ଓଡ଼ିଆ ଭାଷା ସୁନ୍ଦର ।", 160000, 100, normalize) is None
+    assert reason("୨୦୨୬ ସାଲ", 160000, 50, normalize) == "has digit"
+    assert reason("2026 ସାଲ", 160000, 50, normalize) == "has digit"
+    assert reason("ଆଜି ଭଲ I", 160000, 50, normalize) == "has Latin letter"
+    assert reason("AIରେ ଗବେଷଣା", 160000, 50, normalize) == "has Latin letter"
+    assert reason("ଓଡ଼ିଆ ଭାଷା", 30 * 16000 + 1, 50, normalize) == "over 30 s"
+    assert reason("ଓଡ଼ିଆ ଭାଷା", 160000, 446, normalize) == "label over 445 text tokens"
+    assert reason("। , -", 160000, 10, normalize) == "no text after normalisation"
+
+
+def test_mix_selection_rules_tie_breaking_and_beam_threshold():
+    from fractions import Fraction
+    g = runpy.run_path(str(SCRIPTS / "snapshot_eval.py"))
+    choose_mix, choose_beams, exact_mean_wer = g["choose_mix"], g["choose_beams"], g["exact_mean_wer"]
+    assert g["mix_label"]("b1", 7578, 100, 1) == "b1-step7578"
+    assert g["mix_label"]("b1", 7578, 85, 1) == "b1-step7578-mix85"
+    assert g["mix_label"]("b1", 7578, 100, 5) == "b1-step7578-beam5"
+    assert g["mix_label"]("b1", 7578, 70, 5) == "b1-step7578-mix70-beam5"
+
+    # Lowest mean wins; exact tie goes to higher run B share
+    assert choose_mix({100: Fraction(35, 100), 85: Fraction(34, 100), 70: Fraction(36, 100), 50: Fraction(38, 100)}) == 85
+    assert choose_mix({100: Fraction(35, 100), 85: Fraction(35, 100), 70: Fraction(36, 100)}) == 100
+    assert choose_mix({100: Fraction(36, 100), 85: Fraction(34, 100), 70: Fraction(34, 100)}) == 85
+
+    # Beam search kept strictly when improvement > 0.5 points (1/200)
+    assert choose_beams(Fraction(350, 1000), Fraction(345, 1000)) == 1       # exact 0.5 pts -> keep greedy
+    assert choose_beams(Fraction(3500, 10000), Fraction(3449, 10000)) == 5   # 0.51 pts -> keep beam 5
+    assert choose_beams(Fraction(350, 1000), Fraction(351, 1000)) == 1       # worse -> keep greedy
+    assert choose_beams(0.3500, 0.3450) == 1                                 # float IEEE-754 edge case!
+    assert choose_beams(0.3500, 0.3449) == 5
+
+    scores = {"cv": {"word_errors": 30, "ref_words": 100},
+              "spring": {"word_errors": 40, "ref_words": 100},
+              "fleurs": {"word_errors": 20, "ref_words": 100}}
+    assert exact_mean_wer(scores) == Fraction(3, 10)
+
+
+@needs_bash
+def test_colab_snapshot_eval_job_script_has_lf_endings_and_parses():
+    assert b"\r" not in SNAP_JOB.read_bytes()
+    subprocess.run(["bash", "-n", str(SNAP_JOB)], check=True)
+
+
+@needs_bash
+@pytest.mark.parametrize("steps, mix, message", [
+    ("7578", "85,70,50", "must include 100"),
+    ("7578", "100,85,85", "lists a weight twice"),
+    ("7578", "100,0", "comma-separated list of percentages"),
+    ("7578,6477", "100,85", "requires exactly one step"),
+])
+def test_colab_snapshot_eval_job_refuses_bad_mix_weights(tmp_path, steps, mix, message):
+    env = {**os.environ, "HOME": str(tmp_path), "PATH": "/usr/bin:/bin", "ODIA_MIX_WEIGHTS": mix}
+    args = ["results/b1-kept-snapshots", steps, "L4,T4", "odia-b1mix", "results/b1-weight-mix"]
+    result = subprocess.run(["bash", str(SNAP_JOB), *args], capture_output=True, text=True, env=env, timeout=60)
+    assert result.returncode == 2, result.stderr
+    assert message in result.stderr
+    assert not (tmp_path / ".cache").exists()

@@ -40,7 +40,7 @@ MAX_MINUTES=${6:-}
 rate_of() {  # compute units per hour, as in colab_train_job.sh (an L4 cost 2.73 in December 2026)
   case $1 in
     T4) echo 1.4 ;;
-    L4) echo 2.0 ;;
+    L4) echo 2.8 ;;
     G4) echo 10.0 ;;
     A100) echo 6.7 ;;
     *) return 1 ;;
@@ -92,6 +92,27 @@ if ! [[ $FLOOR =~ ^[0-9]{1,4}([.][0-9]{1,2})?$ ]]; then
 fi
 LABEL=${ODIA_SNAP_LABEL:-indicwhisper-odia-b1}
 [[ $LABEL =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || { echo "ODIA_SNAP_LABEL must be a plain name, not $LABEL" >&2; exit 2; }
+MIX_WEIGHTS=${ODIA_MIX_WEIGHTS:-}
+MIX_LIST=()
+if [ -n "$MIX_WEIGHTS" ]; then
+  if ! [[ $MIX_WEIGHTS =~ ^(100|[1-9][0-9]?)(,(100|[1-9][0-9]?))*$ ]]; then
+    echo "ODIA_MIX_WEIGHTS must be a comma-separated list of percentages (1-100), not $MIX_WEIGHTS" >&2
+    exit 2
+  fi
+  IFS=, read -r -a MIX_LIST <<<"$MIX_WEIGHTS"
+  if [ "$(printf '%s\n' "${MIX_LIST[@]}" | sort -u | wc -l)" -ne "${#MIX_LIST[@]}" ]; then
+    echo "ODIA_MIX_WEIGHTS lists a weight twice: $MIX_WEIGHTS" >&2
+    exit 2
+  fi
+  if [[ ,$MIX_WEIGHTS, != *,100,* ]]; then
+    echo "ODIA_MIX_WEIGHTS must include 100 (run B itself): $MIX_WEIGHTS" >&2
+    exit 2
+  fi
+  if [ "${#STEP_LIST[@]}" -ne 1 ]; then
+    echo "ODIA_MIX_WEIGHTS requires exactly one step in STEPS, not $STEPS" >&2
+    exit 2
+  fi
+fi
 
 cd "$(dirname "$0")/.." || exit 1
 # REQUEST_TIMEOUT is read by the CLI's kernel client (workaround for issue #285); COLAB_CLI_* are set for colab new below
@@ -370,41 +391,76 @@ step_checked() {  # step_checked STEP: 0 if OUTDIR/step-N has every file its out
   (cd "$d" && sha256sum -c --quiet outputs.sha256) >/dev/null 2>&1 || return 1
   uv run python -I scripts/snapshot_eval.py check --dir "$d" --step "$1" --label "$LABEL" >/dev/null 2>&1
 }
+mix_dev_checked() {  # mix_dev_checked STEP WEIGHT BEAMS
+  local d="$R/mix-$2-b$3"
+  [ -s "$R/dev_fleurs.csv" ] && [ -s "$d/outputs.sha256" ] || return 1
+  (cd "$d" && sha256sum -c --quiet outputs.sha256) >/dev/null 2>&1 || return 1
+  uv run python -I scripts/snapshot_eval.py check-mix --dir "$d" --fleurs-dev "$R/dev_fleurs.csv" \
+    --step "$1" --weight "$2" --beams "$3" --label "$LABEL" >/dev/null 2>&1
+}
+mix_test_checked() {  # mix_test_checked SUBSET FULL_LABEL
+  local d="$R/test-$1"
+  [ -s "$d/outputs.sha256" ] || return 1
+  (cd "$d" && sha256sum -c --quiet outputs.sha256) >/dev/null 2>&1 || return 1
+  uv run python -I scripts/snapshot_eval.py check-test --dir "$d" --subset "$1" --label "$2" >/dev/null 2>&1
+}
 TODO=()
-for st in "${STEP_LIST[@]}"; do
-  if step_checked "$st"; then
-    early "step $st: already scored and checked in $R/step-$st: skipped"
-    continue
-  fi
-  if [ -e "$R/step-$st" ]; then
-    mkdir -p "$R/earlier" && mv "$R/step-$st" "$R/earlier/step-$st-$(date +%Y%m%d-%H%M%S)" || exit 1
-  fi
-  TODO+=("$st")
-done
-[ "${#TODO[@]}" -gt 0 ] || { early "every step is scored already"; exit 0; }
-# The dev set's precision and batch size depend on the GPU type, and the dev WERs of all steps choose the snapshot:
-# when steps scored by an earlier run are kept in OUTDIR, the rest are scored on the same GPU type.
 PIN=''
-for d in "$R"/step-*; do  # every step kept in OUTDIR, also one that a run with another STEPS list scored
-  st=${d##*/step-}
-  [[ $st =~ ^[1-9][0-9]*$ ]] && step_checked "$st" || continue  # a step folder that fails the check holds no kept scores
-  dev=$(uv run python -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["machine"]["device"])' \
-    "$R/step-$st/run_info.json" 2>/dev/null) ||
-    { early "cannot read the GPU of step $st from its run_info.json" >&2; exit 1; }
-  case $dev in
-    *T4*) g=T4 ;;
-    *L4*) g=L4 ;;
-    *A100*) g=A100 ;;
-    *"RTX PRO 6000"*) g=G4 ;;  # Colab's G4: NVIDIA RTX PRO 6000 Blackwell Server Edition
-    *) early "step $st was scored on a '$dev', a GPU this script does not know: score every step again into a new" \
-         "OUTDIR" >&2; exit 1 ;;
-  esac
-  if [ -n "$PIN" ] && [ "$g" != "$PIN" ]; then
-    early "$R holds steps scored on a $PIN and on a $g: score every step again into a new OUTDIR" >&2
-    exit 1
-  fi
-  PIN=$g
-done
+if [ -n "$MIX_WEIGHTS" ]; then
+  TODO=("${STEP_LIST[@]}")
+  for d in "$R"/mix-*-b*; do
+    [ -s "$d/outputs.sha256" ] && [ -s "$d/run_info.json" ] || continue
+    (cd "$d" && sha256sum -c --quiet outputs.sha256) >/dev/null 2>&1 || continue
+    dev=$(uv run python -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["machine"]["device"])' \
+      "$d/run_info.json" 2>/dev/null) || continue
+    case $dev in
+      *T4*) g=T4 ;;
+      *L4*) g=L4 ;;
+      *A100*) g=A100 ;;
+      *"RTX PRO 6000"*) g=G4 ;;
+      *) early "$d was scored on '$dev', an unknown GPU: use a new OUTDIR" >&2; exit 1 ;;
+    esac
+    if [ -n "$PIN" ] && [ "$g" != "$PIN" ]; then
+      early "$R holds mixes scored on a $PIN and on a $g: use a new OUTDIR" >&2
+      exit 1
+    fi
+    PIN=$g
+  done
+else
+  for st in "${STEP_LIST[@]}"; do
+    if step_checked "$st"; then
+      early "step $st: already scored and checked in $R/step-$st: skipped"
+      continue
+    fi
+    if [ -e "$R/step-$st" ]; then
+      mkdir -p "$R/earlier" && mv "$R/step-$st" "$R/earlier/step-$st-$(date +%Y%m%d-%H%M%S)" || exit 1
+    fi
+    TODO+=("$st")
+  done
+  [ "${#TODO[@]}" -gt 0 ] || { early "every step is scored already"; exit 0; }
+  # The dev set's precision and batch size depend on the GPU type, and the dev WERs of all steps choose the snapshot:
+  # when steps scored by an earlier run are kept in OUTDIR, the rest are scored on the same GPU type.
+  for d in "$R"/step-*; do  # every step kept in OUTDIR, also one that a run with another STEPS list scored
+    st=${d##*/step-}
+    [[ $st =~ ^[1-9][0-9]*$ ]] && step_checked "$st" || continue  # a step folder that fails the check holds no kept scores
+    dev=$(uv run python -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["machine"]["device"])' \
+      "$R/step-$st/run_info.json" 2>/dev/null) ||
+      { early "cannot read the GPU of step $st from its run_info.json" >&2; exit 1; }
+    case $dev in
+      *T4*) g=T4 ;;
+      *L4*) g=L4 ;;
+      *A100*) g=A100 ;;
+      *"RTX PRO 6000"*) g=G4 ;;  # Colab's G4: NVIDIA RTX PRO 6000 Blackwell Server Edition
+      *) early "step $st was scored on a '$dev', a GPU this script does not know: score every step again into a new" \
+           "OUTDIR" >&2; exit 1 ;;
+    esac
+    if [ -n "$PIN" ] && [ "$g" != "$PIN" ]; then
+      early "$R holds steps scored on a $PIN and on a $g: score every step again into a new OUTDIR" >&2
+      exit 1
+    fi
+    PIN=$g
+  done
+fi
 if [ -n "$PIN" ]; then
   [[ ,$GPUS, == *,"$PIN",* ]] ||
     { early "the steps already in $R were scored on a $PIN: GPUS must include $PIN" >&2; exit 2; }
@@ -656,6 +712,7 @@ put() {  # put LOCAL REMOTE [UNTIL]: colab upload, up to 12 tries of up to 10 mi
   return 1
 }
 MKDIRS=/content/odia/snapeval/up
+[ -z "$MIX_WEIGHTS" ] || MKDIRS="$MKDIRS:/content/odia/snapeval/base_iw:/content/odia/snapeval/mix_models"
 for st in "${TODO[@]}"; do MKDIRS="$MKDIRS:/content/odia/snapeval/parts/step-$st"; done
 ready() { cell "$TMPD/ready.py" 180 "ODIA_RELEASE_IN_S=$((HARD - 30 - $(date +%s)))" "ODIA_MKDIRS=$MKDIRS"; }
 { ready || ready; } && grep -q '^odia-job-ready' "$TMPD/cell.out" || { say "the machine does not answer"; exit 1; }
@@ -868,8 +925,10 @@ score_tests() {
 }
 
 # 4. The prep cell runs while the first snapshot goes up.
+PREP_ENVS=(ODIA_SNAP_MODE=prep)
+[ -z "$MIX_WEIGHTS" ] || PREP_ENVS+=(ODIA_MIX_PREP=1)
 say "prep cell: test sets and dev set on the machine, while step ${TODO[0]}'s parts go up"
-run_cell prep ODIA_SNAP_MODE=prep
+run_cell prep "${PREP_ENVS[@]}"
 first_up=1
 upload_parts "${TODO[0]}" || first_up=0
 wait_cell prep || { say "the prep cell did not end: the machine may be lost"; exit 1; }
@@ -878,7 +937,7 @@ fetch /content/odia/snapeval/prep.json "$R/prep.json"
 if [ ! -e "$R/prep_log.txt" ] && [ ! -e "$R/prep.json" ] && grep -q 'File or directory not found' "$TMPD/dl.out"; then
   # colab exec failed before the kernel had the cell (the idle cell then finds the kernel idle at once)
   say "the machine has no prep_log.txt and no prep.json: the prep cell did not run; sending it once more"
-  run_cell prep ODIA_SNAP_MODE=prep
+  run_cell prep "${PREP_ENVS[@]}"
   wait_cell prep || { say "the prep cell did not end: the machine may be lost"; exit 1; }
   fetch /content/odia/snapeval/prep_log.txt "$R/prep_log.txt"
   fetch /content/odia/snapeval/prep.json "$R/prep.json"
@@ -887,13 +946,237 @@ if ! grep -q '"ok": true' "$R/prep.json" 2>/dev/null; then
   say "the prep cell failed: see $R/prep_log.txt and $R/prep.json"
   exit 1
 fi
+if [ -n "$MIX_WEIGHTS" ]; then
+  fetch /content/odia/snapeval/dev_fleurs.csv "$R/dev_fleurs.csv" || { say "download of dev_fleurs.csv failed"; exit 1; }
+  if [ "$(wc -l <"$R/dev_fleurs.csv")" -ne 151 ]; then
+    say "dev_fleurs.csv does not hold 150 clips (lines: $(wc -l <"$R/dev_fleurs.csv"))"
+    exit 1
+  fi
+fi
 say "prep done on the machine (details in $R/prep.json)"
 if [ "$first_up" -eq 0 ]; then
   upload_parts "${TODO[0]}" || exit 1
 fi
 
-# 5. The steps. Each cell runs while the next snapshot goes up; the next cell starts only once this step's outputs are
-# on the laptop, sha256 checked, and pass scripts/snapshot_eval.py check.
+# 5. Scoring: weight-mix mode (ODIA_MIX_WEIGHTS) or normal snapshot-scoring loop.
+if [ -n "$MIX_WEIGHTS" ]; then
+  st=${TODO[0]}
+
+  fetch_verified() {  # fetch_verified NAME REMOTE_SUBDIR LOCAL_SUBDIR
+    local name=$1 rdir="/content/odia/out/snapeval/$2" target="$R/$3" dl="$R/.download-$1"
+    local sha fname try good r line lines=()
+    NOT_RUN=0
+    rm -rf "$dl" && mkdir -p "$dl" || return 1
+    fetch "$rdir/outputs.sha256" "$dl/outputs.sha256"
+    r=$?
+    if [ "$r" -ne 0 ]; then
+      if [ "$r" -eq 2 ] && grep -q 'File or directory not found' "$TMPD/dl.out"; then
+        fetch "$rdir/log.txt" "$dl/log.txt"
+        r=$?
+        if [ "$r" -eq 2 ] && grep -q 'File or directory not found' "$TMPD/dl.out"; then NOT_RUN=1; fi
+        fetch "$rdir/run_info.json" "$dl/run_info.json"
+      fi
+      rm -f "$dl/outputs.sha256"
+      rm -rf "$R/failed-$name" && mv "$dl" "$R/failed-$name"
+      return 1
+    fi
+    if grep -qvE '^[0-9a-f]{64}  [A-Za-z0-9][A-Za-z0-9._-]*$' "$dl/outputs.sha256"; then
+      say "$name: outputs.sha256 has a bad line"
+      return 1
+    fi
+    mapfile -t lines <"$dl/outputs.sha256"
+    for line in "${lines[@]}"; do
+      read -r sha fname <<<"$line"
+      good=0
+      for try in 1 2; do
+        fetch "$rdir/$fname" "$dl/$fname" || break
+        if [ "$(sha256sum <"$dl/$fname" | cut -c 1-64)" = "$sha" ]; then
+          good=1
+          break
+        fi
+        say "$name: $fname: sha256 mismatch"
+      done
+      if [ "$good" -eq 0 ]; then
+        rm -rf "$R/failed-$name" && mv "$dl" "$R/failed-$name"
+        return 1
+      fi
+    done
+    rm -rf "$target" && mv "$dl" "$target" || return 1
+    say "$name: downloaded $(wc -l <"$target/outputs.sha256") files, sha256 checked, into $target"
+  }
+
+  run_verified_cell() {  # run_verified_cell NAME REMOTE_SUBDIR LOCAL_SUBDIR ENV...
+    local name=$1 rsub=$2 lsub=$3 resent=0
+    shift 3
+    run_cell "$name" "$@"
+    if ! wait_cell "$name"; then
+      say "$name: the cell did not end before the time limit, or the machine is lost"
+      fetch_verified "$name" "$rsub" "$lsub"
+      return 1
+    fi
+    if ! fetch_verified "$name" "$rsub" "$lsub"; then
+      if [ "$NOT_RUN" -eq 1 ] && [ $(($(date +%s) + 600)) -le "$PROC_END" ]; then
+        say "$name: no log.txt on the machine: sending cell once more"
+        rm -rf "$R/failed-$name"
+        run_cell "$name" "$@"
+        if ! wait_cell "$name"; then
+          say "$name: retry cell did not end"
+          fetch_verified "$name" "$rsub" "$lsub"
+          return 1
+        fi
+        resent=1
+      fi
+      if [ "$resent" -eq 0 ] || ! fetch_verified "$name" "$rsub" "$lsub"; then
+        say "$name: failed or outputs could not be downloaded; see $R/failed-$name"
+        return 1
+      fi
+    fi
+    return 0
+  }
+
+  download_model_parts() {  # download_model_parts WEIGHT
+    local w=$1 rdir="/content/odia/out/snapeval/model-mix-$1" mdir="$R/model"
+    local sha fname try good line lines=() n=0 total
+    mkdir -p "$mdir" || return 1
+    fetch "$rdir/export_info.json" "$mdir/export_info.json" || return 1
+    fetch "$rdir/log.txt" "$mdir/log.txt"
+    fetch "$rdir/model.sha256" "$mdir/model.sha256" || return 1
+    if grep -qvE "^[0-9a-f]{64}  model-mix${w}\\.tar\\.part[0-9]{3}\$" "$mdir/model.sha256"; then
+      say "model-mix-$w: model.sha256 has an unexpected line"
+      return 1
+    fi
+    mapfile -t lines <"$mdir/model.sha256"
+    total=${#lines[@]}
+    say "model-mix-$w: downloading $total weight parts to $mdir"
+    for line in "${lines[@]}"; do
+      read -r sha fname <<<"$line"
+      if [ -s "$mdir/$fname" ] && [ "$(sha256sum <"$mdir/$fname" | cut -c 1-64)" = "$sha" ]; then
+        n=$((n + 1))
+        continue
+      fi
+      good=0
+      for try in 1 2; do
+        fetch "$rdir/$fname" "$mdir/$fname.tmp" || break
+        if [ "$(sha256sum <"$mdir/$fname.tmp" | cut -c 1-64)" = "$sha" ]; then
+          mv -f "$mdir/$fname.tmp" "$mdir/$fname"
+          good=1
+          break
+        fi
+        rm -f "$mdir/$fname.tmp"
+        say "model-mix-$w: $fname: sha256 mismatch"
+      done
+      if [ "$good" -eq 0 ]; then
+        say "model-mix-$w: failed to download $fname"
+        return 1
+      fi
+      n=$((n + 1))
+      [ $((n % 20)) -ne 0 ] || say "model-mix-$w: $n of $total parts down"
+    done
+    (cd "$mdir" && sha256sum -c --quiet model.sha256) || { say "model-mix-$w: sha256sum -c failed"; return 1; }
+    say "model-mix-$w: all $total parts downloaded and sha256 verified in $mdir"
+  }
+
+  # 5a. Greedy dev evaluation for each mix weight
+  for w in "${MIX_LIST[@]}"; do
+    if mix_dev_checked "$st" "$w" 1; then
+      say "mix ${w}% (beams 1): already scored and checked in $R/mix-$w-b1: skipped"
+      continue
+    fi
+    [ $(($(date +%s) + 300)) -le "$PROC_END" ] || { say "no time left for mix ${w}% dev"; exit 1; }
+    say "mix ${w}% (beams 1): scoring 3 dev sets (cv, spring, fleurs)"
+    run_verified_cell "mix-$w-b1" "mix-$w-b1" "mix-$w-b1" \
+      ODIA_SNAP_MODE=mix_dev ODIA_SNAP_STEP="$st" ODIA_SNAP_LABEL="$LABEL" \
+      ODIA_MIX_WEIGHT="$w" ODIA_NUM_BEAMS=1 || exit 1
+    bg - uv run python -I scripts/snapshot_eval.py check-mix --dir "$R/mix-$w-b1" \
+      --fleurs-dev "$R/dev_fleurs.csv" --step "$st" --weight "$w" --beams 1 --label "$LABEL" ||
+      { say "mix ${w}% (beams 1): check-mix failed"; exit 1; }
+  done
+
+  CHOSEN_W=$(uv run python -I scripts/snapshot_eval.py select-mix --dir "$R" --weights "$MIX_WEIGHTS") ||
+    { say "select-mix failed"; exit 1; }
+  say "selected mix weight by 3-dev mean WER (tie -> higher run B): ${CHOSEN_W}%"
+
+  # 5b. Beam search (num_beams=5) check on chosen model's 3 dev sets
+  if mix_dev_checked "$st" "$CHOSEN_W" 5; then
+    say "mix ${CHOSEN_W}% (beams 5): already scored and checked in $R/mix-$CHOSEN_W-b5: skipped"
+  else
+    [ $(($(date +%s) + 600)) -le "$PROC_END" ] || { say "no time left for beam 5 dev"; exit 1; }
+    say "mix ${CHOSEN_W}% (beams 5): scoring 3 dev sets"
+    run_verified_cell "mix-$CHOSEN_W-b5" "mix-$CHOSEN_W-b5" "mix-$CHOSEN_W-b5" \
+      ODIA_SNAP_MODE=mix_dev ODIA_SNAP_STEP="$st" ODIA_SNAP_LABEL="$LABEL" \
+      ODIA_MIX_WEIGHT="$CHOSEN_W" ODIA_NUM_BEAMS=5 || exit 1
+    bg - uv run python -I scripts/snapshot_eval.py check-mix --dir "$R/mix-$CHOSEN_W-b5" \
+      --fleurs-dev "$R/dev_fleurs.csv" --step "$st" --weight "$CHOSEN_W" --beams 5 --label "$LABEL" ||
+      { say "mix ${CHOSEN_W}% (beams 5): check-mix failed"; exit 1; }
+  fi
+
+  CHOSEN_BEAMS=$(uv run python -I scripts/snapshot_eval.py select-beam --dir "$R" --weight "$CHOSEN_W") ||
+    { say "select-beam failed"; exit 1; }
+  FULL_LABEL=$(uv run python -I scripts/snapshot_eval.py mix-label --label "$LABEL" --step "$st" \
+    --weight "$CHOSEN_W" --beams "$CHOSEN_BEAMS") || { say "mix-label failed"; exit 1; }
+  say "selected decoding: weight=${CHOSEN_W}%, num_beams=${CHOSEN_BEAMS}, label=${FULL_LABEL} (details in $R/selection.json)"
+
+  # 5c. Export chosen mix weights on machine (if a mix won)
+  if [ "$CHOSEN_W" -lt 100 ]; then
+    say "exporting chosen mix (${CHOSEN_W}% run B) to HF float16 folder and 16 MiB tar parts"
+    run_cell "export-mix-$CHOSEN_W" ODIA_SNAP_MODE=mix_export ODIA_SNAP_STEP="$st" \
+      ODIA_SNAP_LABEL="$LABEL" ODIA_MIX_WEIGHT="$CHOSEN_W"
+    wait_cell "export-mix-$CHOSEN_W" || { say "mix_export cell did not end"; exit 1; }
+    rm -f "$R/export_info.json"
+    fetch "/content/odia/out/snapeval/model-mix-$CHOSEN_W/export_info.json" "$R/export_info.json"
+    if [ ! -e "$R/export_info.json" ] && grep -q 'File or directory not found' "$TMPD/dl.out"; then
+      say "no export_info.json on machine: sending mix_export once more"
+      run_cell "export-mix-$CHOSEN_W" ODIA_SNAP_MODE=mix_export ODIA_SNAP_STEP="$st" \
+        ODIA_SNAP_LABEL="$LABEL" ODIA_MIX_WEIGHT="$CHOSEN_W"
+      wait_cell "export-mix-$CHOSEN_W" || { say "mix_export retry cell did not end"; exit 1; }
+      fetch "/content/odia/out/snapeval/model-mix-$CHOSEN_W/export_info.json" "$R/export_info.json"
+    fi
+    if ! grep -q '"ok": true' "$R/export_info.json" 2>/dev/null; then
+      fetch "/content/odia/out/snapeval/model-mix-$CHOSEN_W/log.txt" "$R/export_log.txt"
+      say "mix_export failed: see $R/export_info.json and $R/export_log.txt"
+      exit 1
+    fi
+    say "mix_export succeeded on machine (details in $R/export_info.json)"
+  fi
+
+  # 5d. Transcribe each test set one by one, downloading and scoring each as soon as it finishes
+  for subset in "${TESTS[@]}"; do
+    if mix_test_checked "$subset" "$FULL_LABEL"; then
+      say "$subset: already transcribed and checked in $R/test-$subset: skipped"
+    else
+      [ $(($(date +%s) + 300)) -le "$PROC_END" ] || { say "no time left for test set $subset"; exit 1; }
+      say "$subset: transcribing with $FULL_LABEL (num_beams=$CHOSEN_BEAMS)"
+      run_verified_cell "test-$subset" "test-$subset" "test-$subset" \
+        ODIA_SNAP_MODE=mix_test ODIA_SNAP_STEP="$st" ODIA_SNAP_LABEL="$LABEL" \
+        ODIA_MIX_WEIGHT="$CHOSEN_W" ODIA_NUM_BEAMS="$CHOSEN_BEAMS" ODIA_TEST_SUBSET="$subset" || exit 1
+      bg - uv run python -I scripts/snapshot_eval.py check-test --dir "$R/test-$subset" \
+        --subset "$subset" --label "$FULL_LABEL" || { say "$subset: check-test failed"; exit 1; }
+    fi
+    extra=()
+    [ "$subset" != kathbath-odia-test ] || extra=(--without-digits)
+    sout="$R/scores/$subset"
+    mkdir -p "$sout" || continue
+    if bg "$sout/score.out" uv run python -I scripts/score.py \
+      --manifest "data/subsets/$subset/manifest.csv" \
+      --predictions "$R/test-$subset/predictions-$subset.csv" \
+      --out "$sout" --expect-models "$FULL_LABEL" "${extra[@]}"
+    then
+      row=$(grep -m 1 "^| $FULL_LABEL |" "$sout/summary.md")
+      say "$subset: scored: $row"
+    else
+      say "$subset: local scoring failed: see $sout/score.out"
+    fi
+  done
+
+  # 5e. Download chosen mix weights with checksum verification (only if a mix won)
+  if [ "$CHOSEN_W" -lt 100 ]; then
+    download_model_parts "$CHOSEN_W" || exit 1
+  fi
+  say "done: weight-mix job finished (weight ${CHOSEN_W}%, beams ${CHOSEN_BEAMS}, label ${FULL_LABEL}); outputs in $R"
+  exit 0
+fi
+
+# Normal snapshot-scoring loop (ODIA_MIX_WEIGHTS unset)
 slowest=$(($(first_step_min "$GPU") * 60))
 prev=''
 done_n=0
