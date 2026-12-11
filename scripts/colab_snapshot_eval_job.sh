@@ -11,16 +11,19 @@
 # while the next snapshot goes up; its outputs come down to OUTDIR/step-N (each file sha256 checked against the list
 # the machine wrote) and scripts/snapshot_eval.py check must pass before the next step starts; then scripts/score.py
 # scores its test predictions into OUTDIR/step-N/scores/SUBSET. A step whose OUTDIR/step-N already passes the check is
-# skipped, and the other steps are then scored on the GPU type it was scored on (the dev set's precision and batch size
-# depend on it). A cell that left nothing on the machine (colab exec failed before the kernel had it) is sent once
-# more. Nothing is written in SNAPDIR. Everything this script prints also goes to OUTDIR/job.log.
+# skipped, and the other steps are then scored on the GPU type that the steps already in OUTDIR were scored on, whatever
+# STEPS list scored them (the dev set's precision and batch size depend on it). A cell that left nothing on the machine
+# (colab exec failed before the kernel had it) is sent once more. Nothing is written in SNAPDIR. Everything this script
+# prints also goes to OUTDIR/job.log, with the runtime's access token blanked out of failed transfers.
 # GPUS: the GPU types to try, in order (T4, L4, G4, A100), each with at most ODIA_TRIES (default 2) colab new attempts;
 # the machines are named SESSION-1, SESSION-2, ... Time limit from the machine's assignment: 420 min on an L4, 720 on a
 # T4, 300 on a G4 or an A100. MAX_MINUTES (5 to 960) can only shorten it, and so can the balance: as in
 # colab_train_job.sh, a watchdog on the machine releases it 30 s before the limit, a timer here ends the job 90 s
 # before it, the balance is checked about every 10 minutes and below ODIA_MIN_BALANCE (default 50) the job ends. A step
 # starts only if the time left covers it (the slowest step so far, or 75 min on an L4, 150 on a T4 and 45 on a G4 or an
-# A100 for the first, plus a fifth). The EXIT trap stops the machine.
+# A100 for the first, plus a fifth), with 10 minutes kept for the end; a GPU type whose limit is too short for the first
+# step is not tried. The next snapshot's upload stops when it could no longer be scored in time. The EXIT trap stops the
+# machine.
 # Exit code: 0 every step scored and checked; 1 failed or not every step fitted in the time (what came down is kept);
 # 2 bad arguments; 3 a machine from this job may still be running: run colab sessions now; 128+N ended by signal N.
 set -uo pipefail
@@ -141,6 +144,7 @@ REAPER_PID=''
 WATCHDOG=0
 PROC_END=''
 KILL_AT=''
+NOT_RUN=0
 
 alive() { [ -n "$TEE_PID" ] && kill -0 "$TEE_PID" 2>/dev/null; }
 say() {
@@ -148,7 +152,11 @@ say() {
   line="$(date +%H:%M:%S) $*"
   if alive; then printf '%s\n' "$line"; else printf '%s\n' "$line" >>"$LOG"; fi
 }
-show() { if alive; then cat "$1"; else cat "$1" >>"$LOG"; fi; }
+# the colab CLI's message for a failed request has the URL, with the runtime's access token in it
+hide_token() { sed 's/colab-runtime-proxy-token=[^[:space:]&]*/colab-runtime-proxy-token=(hidden)/g' "$1"; }
+show() { if alive; then hide_token "$1"; else hide_token "$1" >>"$LOG"; fi; }
+# early MESSAGE: a message from before the log's tee starts, to the console and to the log
+early() { printf '%s %s\n' "$(date +%H:%M:%S)" "$*" | tee -a "$LOG"; }
 hm() { date -d "@$1" +%H:%M:%S; }
 # bg OUT COMMAND...: as in colab_train_job.sh (- console, FILE, +FILE to add to FILE); waits, so signals act at once
 bg() {
@@ -365,7 +373,7 @@ step_checked() {  # step_checked STEP: 0 if OUTDIR/step-N has every file its out
 TODO=()
 for st in "${STEP_LIST[@]}"; do
   if step_checked "$st"; then
-    echo "step $st: already scored and checked in $R/step-$st: skipped"
+    early "step $st: already scored and checked in $R/step-$st: skipped"
     continue
   fi
   if [ -e "$R/step-$st" ]; then
@@ -373,33 +381,54 @@ for st in "${STEP_LIST[@]}"; do
   fi
   TODO+=("$st")
 done
-[ "${#TODO[@]}" -gt 0 ] || { echo "every step is scored already"; exit 0; }
+[ "${#TODO[@]}" -gt 0 ] || { early "every step is scored already"; exit 0; }
 # The dev set's precision and batch size depend on the GPU type, and the dev WERs of all steps choose the snapshot:
-# when steps scored by an earlier run are kept, the rest are scored on the same GPU type.
+# when steps scored by an earlier run are kept in OUTDIR, the rest are scored on the same GPU type.
 PIN=''
-for st in "${STEP_LIST[@]}"; do
-  [ -d "$R/step-$st" ] || continue  # after the loop above, only steps that passed the check are still there
+for d in "$R"/step-*; do  # every step kept in OUTDIR, also one that a run with another STEPS list scored
+  st=${d##*/step-}
+  [[ $st =~ ^[1-9][0-9]*$ ]] && step_checked "$st" || continue  # a step folder that fails the check holds no kept scores
   dev=$(uv run python -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["machine"]["device"])' \
-    "$R/step-$st/run_info.json" 2>/dev/null) || { echo "cannot read the GPU of step $st from its run_info.json" >&2; exit 1; }
+    "$R/step-$st/run_info.json" 2>/dev/null) ||
+    { early "cannot read the GPU of step $st from its run_info.json" >&2; exit 1; }
   case $dev in
     *T4*) g=T4 ;;
     *L4*) g=L4 ;;
     *A100*) g=A100 ;;
-    *) echo "step $st was scored on a '$dev', a GPU this script does not know: score every step again into a new" \
+    *"RTX PRO 6000"*) g=G4 ;;  # Colab's G4: NVIDIA RTX PRO 6000 Blackwell Server Edition
+    *) early "step $st was scored on a '$dev', a GPU this script does not know: score every step again into a new" \
          "OUTDIR" >&2; exit 1 ;;
   esac
   if [ -n "$PIN" ] && [ "$g" != "$PIN" ]; then
-    echo "$R holds steps scored on a $PIN and on a $g: score every step again into a new OUTDIR" >&2
+    early "$R holds steps scored on a $PIN and on a $g: score every step again into a new OUTDIR" >&2
     exit 1
   fi
   PIN=$g
 done
 if [ -n "$PIN" ]; then
-  [[ ,$GPUS, == *,"$PIN",* ]] || { echo "the steps already in $R were scored on a $PIN: GPUS must include $PIN" >&2; exit 2; }
+  [[ ,$GPUS, == *,"$PIN",* ]] ||
+    { early "the steps already in $R were scored on a $PIN: GPUS must include $PIN" >&2; exit 2; }
   GPU_LIST=("$PIN")
   GPUS=$PIN
-  echo "the steps already in $R were scored on a $PIN: the others are scored on a $PIN too"
+  early "the steps already in $R were scored on a $PIN: the others are scored on a $PIN too"
 fi
+# A step starts only if the time left covers it (5. below): the first is given first_step_min plus a fifth, and RESERVE
+# minutes stay for the end. A GPU type whose time limit is not longer than that can never score a step: it is not tried.
+RESERVE=10  # minutes for the last downloads and the stop
+FIT=()
+for g in "${GPU_LIST[@]}"; do
+  lim=$(limit_of "$g")
+  if [ -n "$MAX_MINUTES" ] && [ "$MAX_MINUTES" -lt "$lim" ]; then lim=$MAX_MINUTES; fi
+  first=$(($(first_step_min "$g") * 6 / 5))
+  if [ $((lim - RESERVE)) -gt "$first" ]; then
+    FIT+=("$g")
+  else
+    early "a $g gets $lim min, and the first step needs about $first plus $RESERVE for the end: $g is not tried" >&2
+  fi
+done
+[ "${#FIT[@]}" -gt 0 ] || { early "MAX_MINUTES $MAX_MINUTES leaves no time for a step on $GPUS" >&2; exit 2; }
+GPU_LIST=("${FIT[@]}")
+GPUS=$(IFS=,; echo "${FIT[*]}")
 
 exec > >(trap '' HUP INT TERM; exec tee -p -a "$LOG") 2>&1
 TEE_PID=$!
@@ -608,10 +637,14 @@ cell() {  # cell FILE SECONDS [NAME=VALUE...]: runs FILE in the machine's kernel
   show "$TMPD/cell.out"
   return "$rc"
 }
-put() {  # put LOCAL REMOTE: colab upload, up to 12 tries (20 s apart, then 60 s: about 10 minutes); its output only on
-  local try r hung=0  # failure. Stops at once when the session is gone, and after three tries that hung.
+put() {  # put LOCAL REMOTE [UNTIL]: colab upload, up to 12 tries of up to 10 min each (20 s apart, then 60 s); its
+  # output only on failure. Stops at once when the session is gone, after three tries that hung, and when less than
+  # 30 s are left before UNTIL (epoch seconds; default: 150 s before the time limit).
+  local try r hung=0 left until=${3:-$((HARD - 150))}
   for try in $(seq 1 12); do
-    bg "$TMPD/put.out" timeout -k 30 600 colab upload -s "$S" "$1" "$2"
+    left=$((until - $(date +%s)))
+    [ "$left" -ge 30 ] || { say "no time left to upload $1"; return 1; }
+    bg "$TMPD/put.out" timeout -k 30 $((left < 600 ? left : 600)) colab upload -s "$S" "$1" "$2"
     r=$?
     [ "$r" -ne 0 ] || return 0
     show "$TMPD/put.out"
@@ -669,7 +702,6 @@ if usage_now "$TMPD/usage.run"; then
     fi
   fi
 fi
-RESERVE=10  # minutes for the last downloads and the stop
 PROC_END=$((HARD - RESERVE * 60))
 KILL_AT=$((PROC_END + 120))
 monitor &
@@ -721,23 +753,24 @@ wait_cell() {  # wait_cell NAME: waits for the runner; 0 if the cell ended (well
   [ "$state" = ended ]
 }
 
-# upload_parts STEP: every part of the snapshot of STEP, in the order of its list
+# upload_parts STEP [UNTIL]: every part of the snapshot of STEP, in the order of its list; gives up (1) at UNTIL
 upload_parts() {
-  local st=$1 d="$SNAPDIR/step-$1" sha name n=0 total t0
+  local st=$1 until=${2:-$((HARD - 150))} d="$SNAPDIR/step-$1" sha name n=0 total t0
   total=$(wc -l <"$d/snapshot.sha256")
   t0=$(date +%s)
   say "step $st: uploading its $total parts"
   while read -r sha name; do
-    put "$d/$name" "/content/odia/snapeval/parts/step-$st/$name" || { say "upload of $d/$name failed"; return 1; }
+    put "$d/$name" "/content/odia/snapeval/parts/step-$st/$name" "$until" ||
+      { say "upload of $d/$name failed"; return 1; }
     n=$((n + 1))
     [ $((n % 20)) -ne 0 ] || say "step $st: $n of $total parts up"
   done <"$d/snapshot.sha256"
   say "step $st: all $total parts up in $((($(date +%s) - t0) / 60)) min"
 }
 
-# fetch REMOTE LOCAL: colab download, up to 15 tries (10 s apart, then 60 s: about 13 minutes, so that a short break in
-# the laptop's network does not end the job). 1 failed; 2 not there, the session is gone, three tries hung or the time
-# limit is near. A failed try leaves no LOCAL file.
+# fetch REMOTE LOCAL: colab download, up to 15 tries of up to 10 min each (10 s apart, then 60 s: about 13 minutes of
+# pauses, so that a short break in the laptop's network does not end the job). 1 failed; 2 not there, the session is
+# gone, three tries hung or the time limit is near. A failed try leaves no LOCAL file.
 fetch() {
   local try r hung=0 left
   for try in $(seq 1 15); do
@@ -769,15 +802,19 @@ fetch() {
 
 # fetch_step STEP: the step's outputs.sha256 and every file it lists, each sha256 checked (two tries), into
 # $R/.download-N, which becomes $R/step-N only once all are there. Without a list on the machine: its log.txt and
-# run_info.json, if there, for a look, into $R/failed-step-N.
+# run_info.json, if there, for a look, into $R/failed-step-N; NOT_RUN=1 if the machine has no log.txt of the step
+# either (the cell never started).
 fetch_step() {
-  local st=$1 dl="$R/.download-$1" rdir="/content/odia/out/snapeval/step-$1" sha name try good r
+  local st=$1 dl="$R/.download-$1" rdir="/content/odia/out/snapeval/step-$1" sha name try good r line lines=()
+  NOT_RUN=0
   rm -rf "$dl" && mkdir -p "$dl" || return 1
   fetch "$rdir/outputs.sha256" "$dl/outputs.sha256"
   r=$?
   if [ "$r" -ne 0 ]; then
     if [ "$r" -eq 2 ] && grep -q 'File or directory not found' "$TMPD/dl.out"; then
       fetch "$rdir/log.txt" "$dl/log.txt"
+      r=$?
+      if [ "$r" -eq 2 ] && grep -q 'File or directory not found' "$TMPD/dl.out"; then NOT_RUN=1; fi
       fetch "$rdir/run_info.json" "$dl/run_info.json"
     fi
     rm -f "$dl/outputs.sha256"
@@ -788,7 +825,10 @@ fetch_step() {
     say "step $st: outputs.sha256 has a line that is not 'sha256  name'"
     return 1
   fi
-  while read -r sha name; do
+  # the list is read first: on a Windows drive, a folder with an open file in it cannot be renamed
+  mapfile -t lines <"$dl/outputs.sha256"
+  for line in "${lines[@]}"; do
+    read -r sha name <<<"$line"
     good=0
     for try in 1 2; do
       fetch "$rdir/$name" "$dl/$name" || break
@@ -802,7 +842,7 @@ fetch_step() {
       rm -rf "$R/failed-step-$st" && mv "$dl" "$R/failed-step-$st"
       return 1
     fi
-  done <"$dl/outputs.sha256"
+  done
   mv "$dl" "$R/step-$st" || return 1
   say "step $st: downloaded the $(wc -l <"$R/step-$st/outputs.sha256") files outputs.sha256 lists, sha256 checked," \
     "into $R/step-$st"
@@ -871,7 +911,9 @@ for i in "${!TODO[@]}"; do
   run_cell "step-$st" ODIA_SNAP_MODE=score ODIA_SNAP_STEP="$st" ODIA_SNAP_LABEL="$LABEL"
   [ -z "$prev" ] || score_tests "$prev"
   next_up=1
-  if [ -n "$next" ]; then upload_parts "$next" || next_up=0; fi
+  # after PROC_END - need the next step could not pass its time check: the upload stops then, so that this step's
+  # outputs still come down in time
+  if [ -n "$next" ]; then upload_parts "$next" $((PROC_END - need)) || next_up=0; fi
   if ! wait_cell "step-$st"; then
     say "step $st: the cell did not end before the time limit, or the machine is lost"
     fetch_step "$st"
@@ -879,8 +921,7 @@ for i in "${!TODO[@]}"; do
   fi
   if ! fetch_step "$st"; then
     resent=0
-    if [ -d "$R/failed-step-$st" ] && [ ! -e "$R/failed-step-$st/log.txt" ] &&
-      grep -q 'File or directory not found' "$TMPD/dl.out" && [ $(($(date +%s) + need)) -le "$PROC_END" ]; then
+    if [ "$NOT_RUN" -eq 1 ] && [ $(($(date +%s) + need)) -le "$PROC_END" ]; then
       # no log.txt on the machine: colab exec failed before the kernel had the cell. The parts are still there.
       say "step $st: the machine has no log.txt of it: the cell did not run; sending it once more"
       rm -rf "$R/failed-step-$st"
@@ -908,8 +949,8 @@ for i in "${!TODO[@]}"; do
   done_n=$((done_n + 1))
   say "step $st: done in $((took / 60)) min ($done_n of ${#TODO[@]})"
   prev=$st
-  if [ "$next_up" -eq 0 ]; then
-    upload_parts "$next" || exit 1
+  if [ "$next_up" -eq 0 ] && [ $(($(date +%s) + slowest * 6 / 5)) -le "$PROC_END" ]; then
+    upload_parts "$next" $((PROC_END - slowest * 6 / 5)) || break  # break: score_tests "$prev" still runs below
   fi
 done
 [ -z "$prev" ] || score_tests "$prev"
