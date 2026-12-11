@@ -3,17 +3,17 @@
 The goal is to fine-tune OpenAI's Whisper to transcribe spoken Odia, including Odia mixed with English.
 
 This repo holds the code to build Odia test sets from Common Voice, Kathbath and SPRING-INX, to run Whisper models on
-them with a Google Colab GPU, and to fine-tune Whisper-small on Common Voice and SPRING-INX. It scores the output with
-word error rate (WER) and character error rate (CER).
+them with a Google Colab GPU, and to fine-tune Whisper-small and IndicWhisper Odia on Common Voice and SPRING-INX. It
+scores the output with word error rate (WER) and character error rate (CER).
 
 ## What's in the repo
 
 | Path | What it holds |
 |---|---|
 | `src/odia_asr/` | Common Voice reading, text normalisation, WER and CER scoring |
-| `scripts/` | dataset statistics, test sets, the training set, Colab inference and training, scoring |
+| `scripts/` | dataset statistics, test sets, the training set, Colab jobs (inference, training, snapshot scoring), WER and CER scoring |
 | `configs/` | models, decoding and training settings for Colab runs |
-| `tests/` | unit tests (the download code runs against a local web server), and a fake Colab CLI for testing the two Colab job scripts |
+| `tests/` | unit tests (the download code runs against a local web server), and a fake Colab CLI for testing the inference and training job scripts |
 | `docs/` | notes on the Common Voice data and on text normalisation, and lists of the Common Voice test clips that published Odia models were scored on |
 | `data/` | datasets and subsets (not in git) |
 | `results/` | predictions, scores and trained weights, one folder per run (not in git) |
@@ -24,7 +24,8 @@ word error rate (WER) and character error rate (CER).
 - [uv](https://docs.astral.sh/uv/). It installs Python 3.11 for this project.
 - For GPU runs: the Colab CLI (`google-colab-cli` 0.8.1) and a Colab account with more than 50 compute units. By
   default, the job scripts will not start a job that could take your balance below 50 units. A training run needs
-  more: see [Fine-tune Whisper-small](#fine-tune-whisper-small).
+  more: see [Fine-tune Whisper-small](#fine-tune-whisper-small) and
+  [Fine-tune IndicWhisper Odia](#fine-tune-indicwhisper-odia).
 
 ## Setup
 
@@ -241,12 +242,12 @@ How the clips are chosen:
   and no Common Voice clip. 12 more SPRING-INX train utterances normalise to empty text, and 1 has an ID that is also
   in the validation split. These 13 are left out of training too.
 - Test clips are never left out, even when a reference is longer than a model can write in one go. On SPRING-INX, 34
-  references are over 445 text tokens (the limit of the new model and IndicWhisper Odia) and 35 are over 444 (the
-  not-fine-tuned Whisper-small, whose prompt also has a language token). The prompt of auro/whisper-cli-small-or is
-  `<|startoftranscript|>` alone, so it may write 447 tokens, but it spends the first on `<|notimestamps|>`: 33
-  references are over its 446. A model that stops at its limit is likely to miss the end of such a reference. These
-  counts are on the text as transcribed but put into Unicode NFC, as the training labels are; after our
-  normalisation, 6 of the 34 fit in 445 tokens. No Common Voice or Kathbath reference is that long.
+  references are over 445 text tokens (the limit of both models fine-tuned here and of IndicWhisper Odia) and 35 are
+  over 444 (the not-fine-tuned Whisper-small, whose prompt also has a language token). The prompt of
+  auro/whisper-cli-small-or is `<|startoftranscript|>` alone, so it may write 447 tokens, but it spends the first on
+  `<|notimestamps|>`: 33 references are over its 446. A model that stops at its limit is likely to miss the end of
+  such a reference. These counts are on the text as transcribed but put into Unicode NFC, as the training labels are;
+  after our normalisation, 6 of the 34 fit in 445 tokens. No Common Voice or Kathbath reference is that long.
 
 In all, training sees 50,116 clips (84.7 h).
 
@@ -278,15 +279,17 @@ The default time limit, counted from the moment Colab assigns the machine, is 6 
 an L4 and 30 minutes on a T4. Three things keep a run inside it. The training script plans to finish 15 minutes
 before the limit (5 minutes when the limit is 30 minutes or less, as on a T4) and trains for fewer steps if it must.
 The job script on your computer stops the machine 90 seconds before the limit. And a watchdog process on the machine
-releases it 30 seconds before the limit, even if your computer is asleep or offline.
+releases it 30 seconds before the limit, even if your computer is asleep or offline. That only limits the cost: keep
+your computer awake and plugged in until the job ends, or the outputs can be lost (see
+[Fine-tune IndicWhisper Odia](#fine-tune-indicwhisper-odia)).
 
 Before it tries a GPU type, the job checks your balance. It must cover 50 units (set `ODIA_MIN_BALANCE` to change the
 floor), plus the GPU's cost for its whole time limit and 1 minute per upload part, plus what the account's running
 machines would use in that time at their current rate. The GPU's cost comes from a table in the job script: 1.4 units
 an hour for a T4, 2.0 for an L4, 6.7 for an A100 and 10.0 for a G4. If the balance falls short, the job skips that
-type. For `train-a1` (19 upload parts), with nothing else running, that comes to about 113 units for a G4, 92 for an
-A100 and 71 for an L4. Colab can charge more than the table: in December 2026 an L4 cost 2.73 units an hour, so a
-10-hour L4 run that keeps 50 units needs about 78.
+type. For `configs/train-a1.json` on `train-a1` (19 upload parts), with nothing else running, that comes to about 113
+units for a G4, 92 for an A100 and 71 for an L4. Colab can charge more than the table: in December 2026 an L4 cost
+2.73 units an hour, so a 10-hour L4 run that keeps 50 units needs about 78.
 
 Right after Colab assigns the machine, and again after the upload, the job checks the account's usage rate. If that
 rate would take the balance below the floor before the limit, the job moves the limit earlier, and the training script
@@ -339,12 +342,82 @@ uv run python scripts/score.py --manifest data/subsets/spring-inx-odia-test/mani
     --out results/whisper-small-odia-a1/spring-inx-odia-test
 ```
 
+## Fine-tune IndicWhisper Odia
+
+[configs/train-b1.json](configs/train-b1.json) fine-tunes IndicWhisper Odia, a Whisper-medium (see [Results](#results)),
+with the same script, training set and dev set as the Whisper-small run above:
+
+```bash
+bash -l scripts/colab_train_job.sh train-a1 configs/train-b1.json G4,A100,L4 odia-b1
+```
+
+The machine takes the starting weights from AI4Bharat's `odia_models.zip`, and the config pins the zip's size and the
+CRC-32 of each file it uses. The tokenizer and feature extractor come from openai/whisper-medium, and the decoder prompt
+is the one above. What differs from the Whisper-small run:
+
+- The learning rate is 1e-5, and training runs for 3 epochs: 9,396 steps of 16 clips.
+- The batch candidates are 2, 4, 8 and 16 clips. On a 24 GB L4, batch 8 runs out of memory, which ends the sweep.
+  Batch 4 is only 7% faster than batch 2 and needs 93% of the GPU's memory by the script's count, over the 85% limit.
+  So the script trains on batches of 2 and adds up the gradients of 8 of them before each step (`effective_batch` in
+  the config).
+- A snapshot is saved every 60 minutes. In our run, copying one (1.5 GB) to the computer running the job took about 13
+  minutes.
+- The time limit is 8 hours on a G4 or an A100 and 16 hours on an L4 (`limit_minutes`), and the training script plans
+  to finish 30 minutes before it (`reserve_minutes`). With nothing else running, the balance check asks for about 133
+  units for a G4, 106 for an A100 and 83 for an L4. At the 2.73 units an hour that an L4 cost in December 2026, a
+  16-hour L4 run that keeps 50 units needs about 95.
+- After the test sets it runs no baselines (`baselines` is empty).
+
+Our one run of this config lost its final weights. It ran on an L4, since Colab refused the G4 and the A100. At 4.9
+clips a second, the 3 epochs were due to take about 9 hours. About an hour before training was due to end, the laptop
+running the job script went to sleep, and while it slept the Colab machine went away. The weights with the lowest dev
+WER and the dev checks after step 3,132 were only on that machine, and no test-set transcripts came back. So keep the
+computer that runs a job script awake and plugged in until the job ends.
+
+Five of the hourly snapshots survived, at steps 3,243, 4,345, 5,411, 6,477 and 7,578. The job script keeps only the
+newest snapshot, so from step 3,243 on we copied each one into `results/b1-kept-snapshots/step-N/` before the next one
+replaced it. The snapshots of steps 10, 1,113 and 2,176 had already been replaced.
+
+### Score kept snapshots
+
+`scripts/colab_snapshot_eval_job.sh` scores snapshots like these on one Colab machine. Put each snapshot in its own
+`step-N/` folder, with the files the training job copied: the tar parts and `snapshot.sha256`. Pack the upload first:
+the three test sets and the list of the 300 dev clips that the training script picked. `pack` takes the test sets and
+the 150 Common Voice dev clips from `data/subsets/train-a1/upload.tar`. It takes the order and texts of all 300 from
+the Whisper-small run's `results/whisper-small-odia-a1/dev_predictions.csv`, since both runs picked the same clips from
+the same training set. The machine downloads SPRING-INX's validation files itself, takes the 150 SPRING-INX dev clips
+from them and checks that the training script's rules pick exactly those. To start the job, give the folder that holds
+the `step-N/` folders, the steps in the order to score them, the GPU types to try, a name for the machine and the
+output folder:
+
+```bash
+uv run python -I scripts/snapshot_eval.py pack
+bash -l scripts/colab_snapshot_eval_job.sh results/b1-kept-snapshots 7578,6477,5411,4345,3243 L4,T4 odia-b1eval \
+    results/b1-snapshot-scores
+```
+
+For each snapshot, the machine transcribes the dev set as the training script's dev checks do, then the test sets as
+its test phase does. It transcribes the dev set from the snapshot's float16 copy of the weights, while the dev checks
+during training used the float32 weights. The next snapshot goes up while the machine transcribes one. Before the next
+one starts, the job script downloads the outputs to `results/b1-snapshot-scores/step-N/`, checks their checksums and
+counts the dev WERs again with `scripts/snapshot_eval.py check`. It scores the test sets into `scores/<test set>/` once
+the next one has started, or at the end for the last one.
+
+If a job ends early, run it again with the same output folder. It skips the snapshots already scored and scores the
+rest on the GPU type those were scored on, because the dev set's precision (bf16 on an L4, A100 or G4, fp16 on a T4)
+and batch size depend on it. If it cannot tell which GPU type that was, it stops: then score every snapshot again into
+a new output folder. The time limits, the balance checks and the exit codes are at the top of the script.
+
 ## Results
 
-Four models on the three test sets:
+Five models on the three test sets:
 
 - Whisper-small fine-tuned here, as described under [Fine-tune Whisper-small](#fine-tune-whisper-small). The score
   files call it `whisper-small-odia-a1`.
+- IndicWhisper Odia fine-tuned here, as described under [Fine-tune IndicWhisper Odia](#fine-tune-indicwhisper-odia).
+  Its final weights were lost, so its rows come from the snapshot at step 7,578 of 9,396.
+  [IndicWhisper Odia across training](#indicwhisper-odia-across-training) says why we chose that one. The score files
+  call it `indicwhisper-odia-b1-step7578`.
 - [openai/whisper-small](https://huggingface.co/openai/whisper-small), not fine-tuned. Whisper has no Odia, so it
   detects another language, most often Bengali, Nepali or Hindi, and writes in a non-Odia script, mostly Devanagari.
 - [auro/whisper-cli-small-or](https://huggingface.co/auro/whisper-cli-small-or): Whisper-small fine-tuned on the
@@ -358,14 +431,17 @@ Four models on the three test sets:
 | Test set | Model | WER % (95% interval) | CER % (95% interval) | WER % after Whisper's `BasicTextNormalizer` |
 |---|---|---|---|---|
 | Common Voice 27.0 test | Whisper-small fine-tuned here | 32.6 (27.9-38.4) | 7.5 (5.9-9.5) | 12.7 |
+| Common Voice 27.0 test | IndicWhisper Odia fine-tuned here (step 7,578) | 25.9 (22.3-30.3) | 5.4 (4.4-6.8) | 9.5 |
 | Common Voice 27.0 test | IndicWhisper Odia | 35.6 (32.8-38.7) | 8.0 (7.1-9.1) | 13.2 |
 | Common Voice 27.0 test | auro/whisper-cli-small-or | 59.7 (54.6-66.5) | 15.6 (13.2-19.0) | 26.4 |
 | Common Voice 27.0 test | openai/whisper-small, not fine-tuned | 174.2 (154.3-190.9) | 186.5 (170.9-203.3) | 184.1 |
 | Kathbath test-unknown | Whisper-small fine-tuned here | 47.9 (41.6-52.2) | 15.7 (12.4-17.9) | 23.0 |
+| Kathbath test-unknown | IndicWhisper Odia fine-tuned here (step 7,578) | 31.4 (27.5-34.0) | 9.5 (7.6-10.7) | 14.1 |
 | Kathbath test-unknown | IndicWhisper Odia | 24.6 (21.5-26.5) | 6.9 (5.6-7.7) | 10.3 |
 | Kathbath test-unknown | auro/whisper-cli-small-or | 80.1 (74.9-83.6) | 27.8 (23.1-31.0) | 43.4 |
 | Kathbath test-unknown | openai/whisper-small, not fine-tuned | 186.9 (175.2-198.0) | 179.6 (171.0-193.6) | 190.1 |
 | SPRING-INX test | Whisper-small fine-tuned here | 45.0 (43.9-46.0) | 24.4 (23.6-25.1) | 32.6 |
+| SPRING-INX test | IndicWhisper Odia fine-tuned here (step 7,578) | 39.9 (38.9-40.9) | 21.3 (20.6-22.0) | 28.2 |
 | SPRING-INX test | IndicWhisper Odia | 74.4 (73.3-75.6) | 46.8 (45.7-47.9) | 60.9 |
 | SPRING-INX test | auro/whisper-cli-small-or | 98.0 (97.3-98.7) | 73.7 (72.3-75.2) | 84.2 |
 | SPRING-INX test | openai/whisper-small, not fine-tuned | 216.4 (205.4-227.8) | 192.6 (185.4-199.9) | 217.6 |
@@ -374,12 +450,17 @@ WER and CER use this repo's normaliser and are the main numbers. The intervals a
 under [Score](#score): they resample speakers on Common Voice and Kathbath, and clips on SPRING-INX. The last column
 is only for comparing with published numbers that were measured after `BasicTextNormalizer`.
 
-The model fine-tuned here is far ahead on SPRING-INX, about 30 points of WER below IndicWhisper Odia, and it is the
-only one of the four that was trained on SPRING-INX. On Common Voice it is a little ahead of IndicWhisper Odia, but
-their intervals overlap. None of the 479 Common Voice test sentences (matched by sentence ID or by text after
-normalisation) and none of the 58 test speakers are among its training or dev clips. On Kathbath it is well behind:
-IndicWhisper Odia was trained on Kathbath's training split, while the model fine-tuned here heard no Kathbath audio at
-all. It beats auro/whisper-cli-small-or, the other fine-tuned Whisper-small, on all three test sets.
+The two models fine-tuned here are the only ones of the five that were trained on SPRING-INX, and they are far ahead
+there: 39.9% WER for IndicWhisper Odia fine-tuned here and 45.0% for Whisper-small fine-tuned here, against 74.4% for
+IndicWhisper Odia. On Common Voice, IndicWhisper Odia fine-tuned here has the lowest WER, about 10 points below
+IndicWhisper Odia, and their intervals do not overlap. Whisper-small fine-tuned here is a little ahead of IndicWhisper
+Odia there, but their intervals overlap. None of the 479 Common Voice test sentences (matched by sentence ID or by text
+after normalisation) and none of the 58 test speakers are among the training or dev clips of either run. IndicWhisper
+Odia fine-tuned here starts from IndicWhisper Odia, though, and some of that model's Common Voice training clips may
+be in the 27.0 test split (see [Published numbers](#published-numbers)). On Kathbath both fall behind IndicWhisper
+Odia, which was trained on Kathbath's training split. Neither run here trained on Kathbath audio, and fine-tuning
+raised IndicWhisper Odia's Kathbath WER from 24.6% to 31.4%. Whisper-small fine-tuned here beats
+auro/whisper-cli-small-or, the other fine-tuned Whisper-small, on all three test sets.
 
 Without the 356 Kathbath clips whose reference has a digit (`--without-digits`, see [Score](#score)), 1,506 clips are
 left:
@@ -387,24 +468,84 @@ left:
 | Model | WER % (95% interval) | CER % (95% interval) | WER % after `BasicTextNormalizer` |
 |---|---|---|---|
 | Whisper-small fine-tuned here | 45.4 (38.9-49.8) | 13.5 (10.1-15.7) | 20.5 |
+| IndicWhisper Odia fine-tuned here (step 7,578) | 28.5 (24.4-31.0) | 7.4 (5.5-8.4) | 11.6 |
 | IndicWhisper Odia | 21.6 (18.7-23.5) | 4.5 (3.4-5.2) | 7.6 |
 | auro/whisper-cli-small-or | 78.9 (72.9-82.6) | 26.1 (21.2-29.2) | 41.3 |
 | openai/whisper-small, not fine-tuned | 186.2 (174.8-197.8) | 175.1 (165.9-188.4) | 184.9 |
 
+### IndicWhisper Odia across training
+
+The IndicWhisper Odia run lost its final weights when its Colab machine went away (see
+[Fine-tune IndicWhisper Odia](#fine-tune-indicwhisper-odia)). Five snapshots survived, and we scored each one on the
+300 dev clips and the three test sets. The rows above are from the snapshot with the lowest mean of the Common Voice
+and SPRING-INX dev WERs, the rule that also picked the Whisper-small weights. We set that rule before we saw any test
+score, so the test sets played no part in the choice. A tie would have gone to the later step. Dev WER % of each
+snapshot, on 150 clips from each set:
+
+| Step | Epoch | Common Voice | SPRING-INX | Mean |
+|---|---|---|---|---|
+| 3,243 | 1.0 | 35.6 | 44.3 | 39.9 |
+| 4,345 | 1.4 | 32.9 | 41.5 | 37.2 |
+| 5,411 | 1.7 | 34.3 | 41.4 | 37.9 |
+| 6,477 | 2.1 | 31.2 | 41.3 | 36.2 |
+| 7,578 | 2.4 | 31.2 | 39.7 | 35.4 |
+
+The last snapshot, step 7,578, has the lowest mean. The test scores of the other four are reported only in the three
+tables below, as a forgetting curve against training step. Step 0 is IndicWhisper Odia before fine-tuning, from the
+tables above. Test WER %:
+
+| Step | Common Voice | Kathbath | Kathbath without digits | SPRING-INX |
+|---|---|---|---|---|
+| 0 | 35.6 | 24.6 | 21.6 | 74.4 |
+| 3,243 | 28.5 | 34.6 | 31.7 | 43.3 |
+| 4,345 | 28.4 | 33.8 | 30.9 | 42.8 |
+| 5,411 | 27.0 | 32.7 | 29.8 | 41.9 |
+| 6,477 | 26.5 | 31.4 | 28.5 | 41.8 |
+| 7,578 | 25.9 | 31.4 | 28.5 | 39.9 |
+
+On Common Voice and SPRING-INX the WER fell at every snapshot. No weights from the last 1,818 steps survived, so we
+cannot tell whether it kept falling. Kathbath first got worse. By step 3,243, about one epoch in, its WER had risen
+from 24.6% to 34.6%. It then fell back to 31.4% by step 6,477 and stayed there. That is about 7 points above where it
+started, and the WER intervals of step 0 and step 7,578 in the tables above do not overlap. The Kathbath clips
+without digits follow the same path, from 21.6% to 31.7% and back to 28.5%, so the clips whose reference has a digit
+do not explain the rise.
+
+Test CER % at the same steps:
+
+| Step | Common Voice | Kathbath | Kathbath without digits | SPRING-INX |
+|---|---|---|---|---|
+| 0 | 8.0 | 6.9 | 4.5 | 46.8 |
+| 3,243 | 6.0 | 10.8 | 8.6 | 23.1 |
+| 4,345 | 6.2 | 10.1 | 8.0 | 22.9 |
+| 5,411 | 5.6 | 9.5 | 7.4 | 22.4 |
+| 6,477 | 5.5 | 9.4 | 7.3 | 22.3 |
+| 7,578 | 5.4 | 9.5 | 7.4 | 21.3 |
+
+Test WER % after `BasicTextNormalizer` at the same steps:
+
+| Step | Common Voice | Kathbath | Kathbath without digits | SPRING-INX |
+|---|---|---|---|---|
+| 0 | 13.2 | 10.3 | 7.6 | 60.9 |
+| 3,243 | 10.5 | 16.0 | 13.5 | 31.1 |
+| 4,345 | 10.5 | 15.0 | 12.5 | 30.4 |
+| 5,411 | 9.7 | 14.2 | 11.8 | 30.0 |
+| 6,477 | 9.6 | 13.9 | 11.5 | 29.6 |
+| 7,578 | 9.5 | 14.1 | 11.6 | 28.2 |
+
 ### How the numbers were made
 
 Every model decodes greedily (one beam) in fp16, 32 clips at a time, with torch 2.14.1 and transformers 5.24.1; each
-run's `run_info.json` records the versions. The model fine-tuned here, IndicWhisper Odia and
-auro/whisper-cli-small-or ran on a Colab L4 right after training. Each could write as many new tokens as its prompt
-leaves room for in Whisper's 448 decoder positions: 445 for the first two and 447 for auro/whisper-cli-small-or. The
-model fine-tuned here used up that room on 44 SPRING-INX clips, and 26 of those clips have a reference longer than 445
-tokens. It also did on 2 Kathbath clips, where it repeated itself: those references have only 187 and 251 tokens. It
-never did on Common Voice. Counts like these come from tokenizing the output text again, which can give a few tokens
-more or fewer than the model generated, so they include every output that comes within 4 tokens of its limit. Two
-kinds of output come out far shorter that way. A character that a model broke off shows as U+FFFD; tokenized again it
-is 1 token (or 1 for a pair), where it mostly cost the model 2, so each U+FFFD counts as 2 tokens here. And 75 outputs
-of the not-fine-tuned Whisper-small repeat one letter written byte by byte, 3 tokens a letter, which tokenizes again
-to 2: they count as the 400 tokens they used, not 267.
+run's `run_info.json` records the versions. Whisper-small fine-tuned here, IndicWhisper Odia and
+auro/whisper-cli-small-or ran on a Colab L4 right after Whisper-small's training. Each could write as many new tokens
+as its prompt leaves room for in Whisper's 448 decoder positions: 445 for the first two and 447 for
+auro/whisper-cli-small-or. Whisper-small fine-tuned here used up that room on 44 SPRING-INX clips, and 26 of those
+clips have a reference longer than 445 tokens. It also did on 2 Kathbath clips, where it repeated itself: those
+references have only 187 and 251 tokens. It never did on Common Voice. Counts like these come from tokenizing the
+output text again, which can give a few tokens more or fewer than the model generated, so they include every output
+that comes within 4 tokens of its limit. Two kinds of output come out far shorter that way. A character that a model
+broke off shows as U+FFFD; tokenized again it is 1 token (or 1 for a pair), where it mostly cost the model 2, so each
+U+FFFD counts as 2 tokens here. And 75 outputs of the not-fine-tuned Whisper-small repeat one letter written byte by
+byte, 3 tokens a letter, which tokenizes again to 2: they count as the 400 tokens they used, not 267.
 
 The rows of the not-fine-tuned Whisper-small come from earlier runs on a Colab T4, one per test set, which let every
 model write at most 400 new tokens. The not-fine-tuned model's output stops at that limit on 25% of the Common Voice
@@ -422,9 +563,15 @@ auro/whisper-cli-small-or's on SPRING-INX. The GPU was different (a T4, then an 
 difference can change which token wins a close call. No WER or CER of either model, on a whole test set or on
 Kathbath's no-digit clips, moved by more than 0.2 points.
 
-Training took 297 minutes on the L4. With the upload, the transcription of the test sets and the downloads, the run
-held the machine for about 6 hours and used 16.4 Colab compute units. The kept weights are from step 14,094 of 15,660
-(epoch 4.5), which had the lowest mean dev WER: 34.1% on Common Voice and 45.2% on SPRING-INX.
+Whisper-small's training took 297 minutes on the L4. With the upload, the transcription of the test sets and the
+downloads, the run held the machine for about 6 hours and used 16.4 Colab compute units. The kept weights are from step
+14,094 of 15,660 (epoch 4.5), which had the lowest mean dev WER: 34.1% on Common Voice and 45.2% on SPRING-INX.
+
+IndicWhisper Odia's training run held its L4 for about 9 hours (544 minutes) and used 23.65 units. The job that scored
+its five snapshots held a Colab T4 for about 4 hours (244 minutes) and used 5.31 units, about 45 minutes a snapshot;
+Colab had refused the L4 twice. It decoded the test sets as above: fp16, 32 clips at a time, at most 445 new tokens.
+The dev set ran in fp16 too, as the training script's dev checks do on a T4. The step 0 rows of the forgetting curve
+come from the L4 run above.
 
 To run the three other models on their own, use [configs/baselines-cv27-test.json](configs/baselines-cv27-test.json),
 [configs/baselines-kathbath-odia-test.json](configs/baselines-kathbath-odia-test.json) and
@@ -476,7 +623,7 @@ Latin-script word, IndicWhisper Odia still has 72.8% WER and 40.8% CER, and auro
 of those clips counts as a deletion. Those 645 include 436 of the 1,387 clips with English words, and they hold 39% of
 all the English words.
 
-The model fine-tuned here saw such transcripts in SPRING-INX's train split, and it writes Latin letters in 1,247 of
+Whisper-small fine-tuned here saw such transcripts in SPRING-INX's train split, and it writes Latin letters in 1,247 of
 its 2,476 outputs; 1,387 references have them. On the 1,089 clips with no Latin-script word its WER is 48.4% and its
 CER 25.6%, a little worse than on the whole test set.
 
@@ -495,16 +642,18 @@ Common Voice is released under CC0, but its terms forbid re-hosting or re-sharin
 speakers. So this repo holds no audio, transcripts or speaker data, and `.gitignore` keeps `data/` and `results/` out
 of git. Do not upload Common Voice audio, transcripts or speaker IDs anywhere public, including Hugging Face. That
 includes `manifest.csv` and `scores.csv`, which hold each clip's reference text and hashed speaker ID. It also
-includes the prediction files, which hold each model's transcript of each clip, and a training run's
-`dev_predictions.csv`, which holds the reference text of each dev clip next to the new model's transcript of it. To
-share your scores, use `summary.md`: it holds error rates and counts of clips and speakers, but no transcripts or
-speaker IDs.
+includes the prediction files, which hold each model's transcript of each clip. The same goes for the
+`dev_predictions.csv` of a training run or a snapshot scoring job, which holds the reference text of each dev clip next
+to the model's transcript of it. To share your scores, use `summary.md`: it holds error rates and counts of clips and
+speakers, but no transcripts or speaker IDs.
 
 The scripts download Kathbath and SPRING-INX from their publishers, and this repo holds none of their audio or text
 either. Check each dataset's license with its publisher before you reuse the data.
 [Kathbath's Hugging Face card](https://huggingface.co/datasets/ai4bharat/Kathbath) gives CC0 in its text and CC BY 4.0
-in its license tag, and the card of the SPRING-INX copy states no license. Credit the publisher either way. Because of
-that missing license, ask SPRING Lab before you publish a model trained on SPRING-INX.
+in its license tag. The card of the SPRING-INX copy on Hugging Face states no license. SPRING Lab's own site,
+[asr.iitm.ac.in](https://asr.iitm.ac.in/), says on its dataset page that SPRING-INX is released under CC BY 4.0
+(checked on 11 December 2026). Credit each publisher when you publish a model trained on its data: for SPRING-INX,
+that is SPRING Lab, IIT Madras, under CC BY 4.0.
 
 ## License
 
