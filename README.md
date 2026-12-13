@@ -1,5 +1,7 @@
 # Odia speech recognition with Whisper
 
+**Published model (Run C, MIT):** [aksabar/whisper-medium-odia-c1](https://huggingface.co/aksabar/whisper-medium-odia-c1) on Hugging Face.
+
 The goal is to fine-tune OpenAI's Whisper to transcribe spoken Odia, including Odia mixed with English.
 
 This repo holds the code to build Odia test sets from Common Voice, Kathbath and SPRING-INX, to run Whisper models on
