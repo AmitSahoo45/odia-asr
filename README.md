@@ -14,7 +14,7 @@ scores the output with word error rate (WER) and character error rate (CER).
 | `scripts/` | dataset statistics, test sets, the training set, Colab jobs (inference, training, snapshot scoring), WER and CER scoring |
 | `configs/` | models, decoding and training settings for Colab runs |
 | `tests/` | unit tests (the download code runs against a local web server), and a fake Colab CLI for testing the inference and training job scripts |
-| `docs/` | notes on the Common Voice data and on text normalisation, and lists of the Common Voice test clips that published Odia models were scored on |
+| `docs/` | notes on the Common Voice data and on text normalisation, lists of the Common Voice test clips that published Odia models were scored on, and the stage-4 error analysis and figures (`docs/analysis/`) |
 | `data/` | datasets and subsets (not in git) |
 | `results/` | predictions, scores and trained weights, one folder per run (not in git) |
 
@@ -408,16 +408,33 @@ rest on the GPU type those were scored on, because the dev set's precision (bf16
 and batch size depend on it. If it cannot tell which GPU type that was, it stops: then score every snapshot again into
 a new output folder. The time limits, the balance checks and the exit codes are at the top of the script.
 
+### Weight mixing and beam search
+
+To check whether run B's forgetting on read speech could be fixed without retraining, we evaluated float32 weight mixes of run B step 7,578 and published IndicWhisper Odia (100%, 85%, 70% and 50% run B) on 450 dev clips (the 150 Common Voice and 150 SPRING-INX dev clips plus 150 FLEURS Odia dev clips) on a Colab L4; every mix had a higher 3-dev mean WER (35.64%, 36.78% and 44.32%) than 100% run B (33.94%), because Common Voice and SPRING-INX degraded faster than FLEURS improved.
+Beam search (`num_beams=5`) on 100% run B lowered the 3-dev mean by 0.14 points (33.80%, below the pre-set 0.5-point threshold), so greedy decoding and unmixed weights were kept.
+
+### Run C: replay 30 hours of Kathbath read speech
+
+[configs/train-c1.json](configs/train-c1.json) keeps run B's exact recipe (IndicWhisper Odia base weights, lr 1e-5, 3 epochs, warm-up 10%, effective batch 16 via 2 x 8) and adds about 30 hours of Kathbath Odia read speech to the training set to undo run B's forgetting:
+
+```bash
+bash -l scripts/colab_train_job.sh train-a1 configs/train-c1.json G4,A100,L4 odia-c1
+```
+
+On the Colab machine, `scripts/colab_train.py` fetches the 150 FLEURS Odia dev clips (`google/fleurs`, `or_in`, `dev` split, SHA-256 pinned to match the weight-mix dev set) and streams the Odia section of IndicSUPERB's `train_audio.tar` via checksum-verified HTTP Range requests (59,784 tar headers verified, 0 bytes of the full 91 GB archive written to disk). It filters out any clip over 30 s, over 445 Whisper text tokens, from a Kathbath test-unknown speaker, or whose normalised text matches a Kathbath test-unknown or FLEURS dev reference (2 clips over 445 tokens dropped; 0 speaker or text overlap, verified independently with a 5/5 positive control), then deterministically samples 17,846 clips (29.98 h) balanced across all 26 Kathbath train speakers (seed 0; min 0.002 h, median 1.201 h, max 1.974 h per speaker). In all, run C trains on 67,962 clips (114.68 h) for 12,741 steps (4,247 steps/epoch), selects weights by the lowest unweighted 3-dev mean WER on the same 450 dev clips, and rotates the 5 newest checksum-verified hourly snapshots plus live logs on the laptop (`keep_snapshots: 5`).
+
 ## Results
 
-Five models on the three test sets:
+Six models on the three test sets:
 
-- Whisper-small fine-tuned here, as described under [Fine-tune Whisper-small](#fine-tune-whisper-small). The score
-  files call it `whisper-small-odia-a1`.
-- IndicWhisper Odia fine-tuned here, as described under [Fine-tune IndicWhisper Odia](#fine-tune-indicwhisper-odia).
-  Its final weights were lost, so its rows come from the snapshot at step 7,578 of 9,396.
-  [IndicWhisper Odia across training](#indicwhisper-odia-across-training) says why we chose that one. The score files
-  call it `indicwhisper-odia-b1-step7578`.
+- **Run C (`indicwhisper-odia-c1`, accepted model):** IndicWhisper Odia fine-tuned here with run B's recipe plus 30 h of
+  Kathbath Odia train, as described under [Run C](#run-c-replay-30-hours-of-kathbath-read-speech). Chosen at step
+  10,620 of 12,741 (epoch 2.5) by the lowest 3-dev mean WER (30.85% against run B's 33.94%).
+- **Run B (`indicwhisper-odia-b1-step7578`):** IndicWhisper Odia fine-tuned here on Common Voice and SPRING-INX only, as
+  described under [Fine-tune IndicWhisper Odia](#fine-tune-indicwhisper-odia). Its final weights were lost, so its rows
+  come from the snapshot at step 7,578 of 9,396.
+- **Run A (`whisper-small-odia-a1`):** Whisper-small fine-tuned here on Common Voice and SPRING-INX, as described under
+  [Fine-tune Whisper-small](#fine-tune-whisper-small).
 - [openai/whisper-small](https://huggingface.co/openai/whisper-small), not fine-tuned. Whisper has no Odia, so it
   detects another language, most often Bengali, Nepali or Hindi, and writes in a non-Odia script, mostly Devanagari.
 - [auro/whisper-cli-small-or](https://huggingface.co/auro/whisper-cli-small-or): Whisper-small fine-tuned on the
@@ -430,45 +447,54 @@ Five models on the three test sets:
 
 | Test set | Model | WER % (95% interval) | CER % (95% interval) | WER % after Whisper's `BasicTextNormalizer` |
 |---|---|---|---|---|
-| Common Voice 27.0 test | Whisper-small fine-tuned here | 32.6 (27.9-38.4) | 7.5 (5.9-9.5) | 12.7 |
-| Common Voice 27.0 test | IndicWhisper Odia fine-tuned here (step 7,578) | 25.9 (22.3-30.3) | 5.4 (4.4-6.8) | 9.5 |
+| Common Voice 27.0 test | **Run C: IndicWhisper Odia + 30 h Kathbath (step 10,620)** | **25.2 (21.7-29.2)** | **5.1 (4.1-6.4)** | **9.0** |
+| Common Voice 27.0 test | Run B: IndicWhisper Odia fine-tuned here (step 7,578) | 25.9 (22.3-30.3) | 5.4 (4.4-6.8) | 9.5 |
+| Common Voice 27.0 test | Run A: Whisper-small fine-tuned here | 32.6 (27.9-38.4) | 7.5 (5.9-9.5) | 12.7 |
 | Common Voice 27.0 test | IndicWhisper Odia | 35.6 (32.8-38.7) | 8.0 (7.1-9.1) | 13.2 |
 | Common Voice 27.0 test | auro/whisper-cli-small-or | 59.7 (54.6-66.5) | 15.6 (13.2-19.0) | 26.4 |
 | Common Voice 27.0 test | openai/whisper-small, not fine-tuned | 174.2 (154.3-190.9) | 186.5 (170.9-203.3) | 184.1 |
-| Kathbath test-unknown | Whisper-small fine-tuned here | 47.9 (41.6-52.2) | 15.7 (12.4-17.9) | 23.0 |
-| Kathbath test-unknown | IndicWhisper Odia fine-tuned here (step 7,578) | 31.4 (27.5-34.0) | 9.5 (7.6-10.7) | 14.1 |
+| Kathbath test-unknown | **Run C: IndicWhisper Odia + 30 h Kathbath (step 10,620)** | **24.0 (20.9-25.9)** | **6.8 (5.4-7.6)** | **10.1** |
+| Kathbath test-unknown | Run B: IndicWhisper Odia fine-tuned here (step 7,578) | 31.4 (27.5-34.0) | 9.5 (7.6-10.7) | 14.1 |
+| Kathbath test-unknown | Run A: Whisper-small fine-tuned here | 47.9 (41.6-52.2) | 15.7 (12.4-17.9) | 23.0 |
 | Kathbath test-unknown | IndicWhisper Odia | 24.6 (21.5-26.5) | 6.9 (5.6-7.7) | 10.3 |
 | Kathbath test-unknown | auro/whisper-cli-small-or | 80.1 (74.9-83.6) | 27.8 (23.1-31.0) | 43.4 |
 | Kathbath test-unknown | openai/whisper-small, not fine-tuned | 186.9 (175.2-198.0) | 179.6 (171.0-193.6) | 190.1 |
-| SPRING-INX test | Whisper-small fine-tuned here | 45.0 (43.9-46.0) | 24.4 (23.6-25.1) | 32.6 |
-| SPRING-INX test | IndicWhisper Odia fine-tuned here (step 7,578) | 39.9 (38.9-40.9) | 21.3 (20.6-22.0) | 28.2 |
+| SPRING-INX test | **Run C: IndicWhisper Odia + 30 h Kathbath (step 10,620)** | **40.5 (39.5-41.6)** | **21.4 (20.6-22.0)** | **28.7** |
+| SPRING-INX test | Run B: IndicWhisper Odia fine-tuned here (step 7,578) | 39.9 (38.9-40.9) | 21.3 (20.6-22.0) | 28.2 |
+| SPRING-INX test | Run A: Whisper-small fine-tuned here | 45.0 (43.9-46.0) | 24.4 (23.6-25.1) | 32.6 |
 | SPRING-INX test | IndicWhisper Odia | 74.4 (73.3-75.6) | 46.8 (45.7-47.9) | 60.9 |
 | SPRING-INX test | auro/whisper-cli-small-or | 98.0 (97.3-98.7) | 73.7 (72.3-75.2) | 84.2 |
 | SPRING-INX test | openai/whisper-small, not fine-tuned | 216.4 (205.4-227.8) | 192.6 (185.4-199.9) | 217.6 |
+
+![Word error rate by model and test set](docs/analysis/wer-by-model.png)
 
 WER and CER use this repo's normaliser and are the main numbers. The intervals are the bootstrap intervals described
 under [Score](#score): they resample speakers on Common Voice and Kathbath, and clips on SPRING-INX. The last column
 is only for comparing with published numbers that were measured after `BasicTextNormalizer`.
 
-The two models fine-tuned here are the only ones of the five that were trained on SPRING-INX, and they are far ahead
-there: 39.9% WER for IndicWhisper Odia fine-tuned here and 45.0% for Whisper-small fine-tuned here, against 74.4% for
-IndicWhisper Odia. On Common Voice, IndicWhisper Odia fine-tuned here has the lowest WER, about 10 points below
-IndicWhisper Odia, and their intervals do not overlap. Whisper-small fine-tuned here is a little ahead of IndicWhisper
-Odia there, but their intervals overlap. None of the 479 Common Voice test sentences (matched by sentence ID or by text
-after normalisation) and none of the 58 test speakers are among the training or dev clips of either run. IndicWhisper
-Odia fine-tuned here starts from IndicWhisper Odia, though, and some of that model's Common Voice training clips may
-be in the 27.0 test split (see [Published numbers](#published-numbers)). On Kathbath both fall behind IndicWhisper
-Odia, which was trained on Kathbath's training split. Neither run here trained on Kathbath audio, and fine-tuning
-raised IndicWhisper Odia's Kathbath WER from 24.6% to 31.4%. Whisper-small fine-tuned here beats
-auro/whisper-cli-small-or, the other fine-tuned Whisper-small, on all three test sets.
+**Run C is the best all-round model.** Paired bootstrap comparisons (10,000 resamples; details in
+[docs/analysis/odia-asr-error-analysis.md](docs/analysis/odia-asr-error-analysis.md)) show:
+
+- Against published IndicWhisper Odia: Run C is far ahead on SPRING-INX (−33.9 points, 95% CI −35.1 to −32.7; note that
+  only our fine-tuned runs trained on SPRING-INX's train split) and on Common Voice (−10.4 points, 95% CI −12.1 to −8.6),
+  and ties IndicWhisper on Kathbath read speech (−0.6 points, 95% CI −1.0 to +0.0; per-speaker average 22.9% vs 23.3%).
+- Against Run B: replaying 30 h of Kathbath read speech undid the forgetting on Kathbath (−7.5 points, 95% CI −8.3 to
+  −5.9), while Common Voice (−0.7 points, 95% CI −1.7 to +0.5) and SPRING-INX (+0.7 points, 95% CI −0.2 to +1.6) stayed
+  within noise.
+- None of the 479 Common Voice test sentences (matched by sentence ID or by text after normalisation) and none of the 58
+  test speakers are among the Common Voice training or dev clips of runs A, B or C. Runs B and C start from IndicWhisper
+  Odia, though, and some of that model's Common Voice training clips may be in the 27.0 test split (see
+  [Published numbers](#published-numbers)). Run A beats auro/whisper-cli-small-or, the other fine-tuned Whisper-small, on
+  all three test sets.
 
 Without the 356 Kathbath clips whose reference has a digit (`--without-digits`, see [Score](#score)), 1,506 clips are
 left:
 
 | Model | WER % (95% interval) | CER % (95% interval) | WER % after `BasicTextNormalizer` |
 |---|---|---|---|
-| Whisper-small fine-tuned here | 45.4 (38.9-49.8) | 13.5 (10.1-15.7) | 20.5 |
-| IndicWhisper Odia fine-tuned here (step 7,578) | 28.5 (24.4-31.0) | 7.4 (5.5-8.4) | 11.6 |
+| **Run C: IndicWhisper Odia + 30 h Kathbath (step 10,620)** | **20.9 (18.1-22.6)** | **4.5 (3.3-5.2)** | **7.5** |
+| Run B: IndicWhisper Odia fine-tuned here (step 7,578) | 28.5 (24.4-31.0) | 7.4 (5.5-8.4) | 11.6 |
+| Run A: Whisper-small fine-tuned here | 45.4 (38.9-49.8) | 13.5 (10.1-15.7) | 20.5 |
 | IndicWhisper Odia | 21.6 (18.7-23.5) | 4.5 (3.4-5.2) | 7.6 |
 | auro/whisper-cli-small-or | 78.9 (72.9-82.6) | 26.1 (21.2-29.2) | 41.3 |
 | openai/whisper-small, not fine-tuned | 186.2 (174.8-197.8) | 175.1 (165.9-188.4) | 184.9 |
@@ -532,6 +558,38 @@ Test WER % after `BasicTextNormalizer` at the same steps:
 | 6,477 | 9.6 | 13.9 | 11.5 | 29.6 |
 | 7,578 | 9.5 | 14.1 | 11.6 | 28.2 |
 
+![Forgetting in run B and its fix in run C](docs/analysis/forgetting-and-fix.png)
+
+Run C's 3-dev curve on the 450 dev clips (150 Common Voice, 150 SPRING-INX, 150 FLEURS Odia dev, L4 bf16, greedy, `max_new_tokens=445`), compared with run B step 7,578's 33.94% threshold on the same clips:
+
+| Step | Epoch | Common Voice | SPRING-INX | FLEURS | 3-dev mean |
+|---|---|---|---|---|---|
+| 10 | 0.0 | 41.99 | 73.96 | 23.40 | 46.45 |
+| 2,124 | 0.5 | 35.73 | 53.53 | 26.31 | 38.52 |
+| 4,248 | 1.0 | 34.64 | 45.36 | 24.44 | 34.81 |
+| 6,372 | 1.5 | 30.55 | 46.43 | 23.81 | 33.60 |
+| 8,496 | 2.0 | 30.13 | 42.85 | 22.61 | 31.86 |
+| **10,620 (chosen)** | **2.5** | **29.05** | **40.39** | **23.11** | **30.85** |
+| 12,741 | 3.0 | 28.38 | 43.72 | 22.40 | 31.50 |
+
+### Error analysis and limits
+
+The full stage-4 error analysis is in [docs/analysis/odia-asr-error-analysis.md](docs/analysis/odia-asr-error-analysis.md).
+
+![SPRING-INX word error rate by audio type, content and clip length](docs/analysis/spring-inx-breakdown.png)
+
+- **Phone audio and short clips are where run C still struggles.** On SPRING-INX, run C scores 44.2% WER on narrowband
+  (phone-quality, 8 kHz upsampled) audio against 37.1% on wideband audio (49.2% vs 38.7% on Odia-only clips; 41.9% vs
+  36.4% on clips with English words). On clips up to 3 seconds, WER is 51.9%, falling to 44.7% on 3-6 s clips, 39.7% on
+  6-10 s clips and 36.1% on clips over 10 s.
+- **Equal to IndicWhisper on read speech, not better.** On Kathbath, run C scores 24.0% against IndicWhisper's 24.6%
+  (paired bootstrap tie; per-speaker average 22.9% vs 23.3%), and writes 0 Latin-script words on Kathbath (down from 284
+  in run B) while still writing Latin-script English words in 1,304 of 2,476 SPRING-INX outputs.
+- **In-domain edge on SPRING-INX.** Only runs A, B and C trained on SPRING-INX's train split; train/test speaker overlap
+  there is unknown, and clip-level bootstrap intervals are narrower than speaker-level intervals.
+- **Clip length and token cap.** At ~1 token per UTF-8 byte on Odia (~15.6 tokens/word), Whisper's 445-token output room
+  holds roughly 28 Odia words per clip, so longer recordings should be split at pauses into pieces of about 10 seconds.
+
 ### How the numbers were made
 
 Every model decodes greedily (one beam) in fp16, 32 clips at a time, with torch 2.14.1 and transformers 5.24.1; each
@@ -571,7 +629,12 @@ IndicWhisper Odia's training run held its L4 for about 9 hours (544 minutes) and
 its five snapshots held a Colab T4 for about 4 hours (244 minutes) and used 5.31 units, about 45 minutes a snapshot;
 Colab had refused the L4 twice. It decoded the test sets as above: fp16, 32 clips at a time, at most 445 new tokens.
 The dev set ran in fp16 too, as the training script's dev checks do on a T4. The step 0 rows of the forgetting curve
-come from the L4 run above.
+come from the L4 run above. The weight-mix and beam-search evaluation held an L4 for 96 minutes across two sessions and
+used 4.22 units (reproducing run B step 7,578's test scores on L4).
+
+Run C held a Colab L4 (`2.73` units/h, bf16 autocast, torch 2.14.1+cu130, transformers 5.24.1) for 784 minutes (729.5
+minutes training 3 epochs = 12,741 steps at 4.8 clips/s, not shortened, plus 26.3 minutes transcribing the three test
+sets in fp16 batch 32 greedy with `max_new_tokens=445` and downloads) and used 35.64 compute units.
 
 To run the three other models on their own, use [configs/baselines-cv27-test.json](configs/baselines-cv27-test.json),
 [configs/baselines-kathbath-odia-test.json](configs/baselines-kathbath-odia-test.json) and
@@ -647,8 +710,9 @@ includes the prediction files, which hold each model's transcript of each clip. 
 to the model's transcript of it. To share your scores, use `summary.md`: it holds error rates and counts of clips and
 speakers, but no transcripts or speaker IDs.
 
-The scripts download Kathbath and SPRING-INX from their publishers, and this repo holds none of their audio or text
-either. Check each dataset's license with its publisher before you reuse the data.
+The scripts download Kathbath (test-unknown from Vistaar and train from IndicSUPERB's object store), FLEURS Odia dev
+(`google/fleurs`, config `or_in`, CC BY 4.0) and SPRING-INX from their publishers, and this repo holds none of their
+audio or text either. Check each dataset's license with its publisher before you reuse the data.
 [Kathbath's Hugging Face card](https://huggingface.co/datasets/ai4bharat/Kathbath) gives CC0 in its text and CC BY 4.0
 in its license tag. The card of the SPRING-INX copy on Hugging Face states no license. SPRING Lab's own site,
 [asr.iitm.ac.in](https://asr.iitm.ac.in/), says on its dataset page that SPRING-INX is released under CC BY 4.0

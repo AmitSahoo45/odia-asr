@@ -1,0 +1,13 @@
+test_set,model,wer,ci_low,ci_high
+Common Voice,Run C (final),25.2,21.8,29.2
+Common Voice,Run B,25.9,22.4,30.2
+Common Voice,Run A (Whisper-small),32.6,28.3,38.1
+Common Voice,IndicWhisper (public),35.6,32.9,38.9
+Kathbath,Run C (final),24,20.9,25.7
+Kathbath,Run B,31.4,27.4,33.9
+Kathbath,Run A (Whisper-small),47.9,41.6,51.9
+Kathbath,IndicWhisper (public),24.6,21.5,26.4
+SPRING-INX,Run C (final),40.5,39.5,41.7
+SPRING-INX,Run B,39.9,38.9,40.9
+SPRING-INX,Run A (Whisper-small),45,44,46.1
+SPRING-INX,IndicWhisper (public),74.4,73.4,75.6
