@@ -1,0 +1,61 @@
+{
+  "upload_tar": "/content/odia/upload.tar",
+  "out_dir": "/content/odia/out/indicwhisper-odia-c1",
+  "label": "indicwhisper-odia-c1",
+  "base_model": "AI4Bharat IndicWhisper Odia (odia_models.zip, whisper-medium-or_alldata_multigpu)",
+  "base_zip": {
+    "url": "https://indicwhisper.objectstore.e2enetworks.net/odia_models.zip",
+    "size": 1411358840,
+    "files": [
+      ["odia_models/whisper-medium-or_alldata_multigpu/config.json", "config.json", 1436131951],
+      ["odia_models/whisper-medium-or_alldata_multigpu/generation_config.json", "generation_config.json", 2451813023],
+      ["odia_models/whisper-medium-or_alldata_multigpu/pytorch_model.bin", "pytorch_model.bin", 2621861076]
+    ]
+  },
+  "processor": "openai/whisper-medium",
+  "processor_revision": "abdf7c39ab9d0397620ccaea8974cc764cd0953e",
+  "epochs": 3,
+  "lr": 1e-5,
+  "warmup_fraction": 0.1,
+  "effective_batch": 16,
+  "batch_candidates": [2, 4, 8, 16],
+  "eval_every_epochs": 0.5,
+  "snapshot_every_minutes": 60,
+  "keep_snapshots": 5,
+  "dev_spring_clips": 150,
+  "fleurs_dev": {
+    "repo": "google/fleurs",
+    "config": "or_in",
+    "split": "dev",
+    "revision": "70bb2e84b976b7e960aa89f1c648e09c59f894dd",
+    "clips": 150,
+    "dev_csv_sha256": "e313f31bb60ca80179eabd993f6e6b18de8166b02da05bc39a56a2dfe332c7b3",
+    "tsv": {
+      "url": "https://huggingface.co/datasets/google/fleurs/resolve/70bb2e84b976b7e960aa89f1c648e09c59f894dd/data/or_in/dev.tsv",
+      "size": 460483,
+      "sha256": "1abf9e21dfca0cba4e60f483255cb96d47b2f8b8d3b474ba21f2bc2017df4ee8"
+    },
+    "audio_tar": {
+      "url": "https://huggingface.co/datasets/google/fleurs/resolve/70bb2e84b976b7e960aa89f1c648e09c59f894dd/data/or_in/audio/dev.tar.gz",
+      "size": 229674555,
+      "sha256": "f9bddd65e871d9f83ae08bc447aabc3e88f37099595ab19301c11b537993ca6b"
+    }
+  },
+  "kathbath_train": {
+    "transcripts_url": "https://objectstore.e2enetworks.net/indic-superb/kathbath/clean/transcripts_n2w.tar",
+    "transcripts_size": 208998400,
+    "transcripts_member": "kb_data_clean_m4a/odia/train/transcription_n2w.txt",
+    "audio_url": "https://objectstore.e2enetworks.net/indic-superb/kathbath/clean/train_audio.tar",
+    "audio_size": 91060029440,
+    "audio_prefix": "kb_data_clean_m4a/odia/",
+    "audio_train_prefix": "kb_data_clean_m4a/odia/train/audio/",
+    "guard_path": "/content/odia/kathbath_test_guard.json",
+    "target_hours": 30.0,
+    "min_hours": 27.0,
+    "max_hours": 33.0
+  },
+  "export_s": 300,
+  "limit_minutes": {"G4": 480, "A100": 600, "L4": 1080},
+  "reserve_minutes": 30,
+  "baselines": []
+}

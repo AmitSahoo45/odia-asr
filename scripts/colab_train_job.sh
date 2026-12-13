@@ -43,10 +43,10 @@ CONFIG=$2
 GPUS=$3
 SBASE=$4
 MAX_MINUTES=${5:-}
-rate_of() {  # compute units per hour: T4 rounded up from colab usage, L4, A100 and G4 from third-party measurements.
-  case $1 in   # Colab can charge more (an L4 cost 2.73 in December 2026); the job log records each machine's rate.
+rate_of() {  # compute units per hour: T4 and L4 from measured colab usage (Dec 2026), A100 and G4 from third-party
+  case $1 in   # measurements; the job log records each machine's live rate.
     T4) echo 1.4 ;;
-    L4) echo 2.0 ;;
+    L4) echo 2.73 ;;
     G4) echo 10.0 ;;
     A100) echo 6.7 ;;
     *) return 1 ;;
@@ -75,9 +75,9 @@ IFS=, read -r -a GPU_LIST <<<"$GPUS"
 for g in "${GPU_LIST[@]}"; do
   rate_of "$g" >/dev/null || { echo "GPUS must be a comma-separated list of T4, L4, G4 and A100, not $GPUS" >&2; exit 2; }
 done
-if [ -n "$MAX_MINUTES" ] && { ! [[ $MAX_MINUTES =~ ^[1-9][0-9]{0,2}$ ]] || [ "$MAX_MINUTES" -lt 5 ] ||
-  [ "$MAX_MINUTES" -gt 960 ]; }; then
-  echo "MAX_MINUTES must be a whole number from 5 to 960, not $MAX_MINUTES" >&2
+if [ -n "$MAX_MINUTES" ] && { ! [[ $MAX_MINUTES =~ ^[1-9][0-9]{0,3}$ ]] || [ "$MAX_MINUTES" -lt 5 ] ||
+  [ "$MAX_MINUTES" -gt 1200 ]; }; then
+  echo "MAX_MINUTES must be a whole number from 5 to 1200, not $MAX_MINUTES" >&2
   exit 2
 fi
 TRIES=${ODIA_TRIES:-2}
@@ -110,18 +110,25 @@ if cfg.get("upload_tar") != "/content/odia/upload.tar":
     sys.exit("upload_tar must be /content/odia/upload.tar")
 limits = cfg.get("limit_minutes", {})
 if not isinstance(limits, dict) or any(
-        k not in ("T4", "L4", "G4", "A100") or type(v) is not int or not 5 <= v <= 960 for k, v in limits.items()):
-    sys.exit("limit_minutes must map T4, L4, G4 or A100 to whole minutes from 5 to 960")
+        k not in ("T4", "L4", "G4", "A100") or type(v) is not int or not 5 <= v <= 1200 for k, v in limits.items()):
+    sys.exit("limit_minutes must map T4, L4, G4 or A100 to whole minutes from 5 to 1200")
 reserve = cfg.get("reserve_minutes")
 if reserve is not None and (type(reserve) is not int or not 5 <= reserve <= 120):
     sys.exit("reserve_minutes must be whole minutes from 5 to 120")
+keep_snaps = cfg.get("keep_snapshots", 1)
+if type(keep_snaps) is not int or not 1 <= keep_snaps <= 10:
+    sys.exit("keep_snapshots must be a whole number from 1 to 10")
 print(cfg["out_dir"])
 print(" ".join("%s=%d" % kv for kv in sorted(limits.items())))
 print("" if reserve is None else reserve)
+print(keep_snaps)
+print(1 if cfg.get("kathbath_train") else 0)
 ' "$CONFIG") || { echo "cannot use $CONFIG (see above)" >&2; exit 1; }
 OUT=$(printf '%s\n' "$CFG_OUT" | sed -n 1p)
 LIMITS=$(printf '%s\n' "$CFG_OUT" | sed -n 2p)
 CFG_RESERVE=$(printf '%s\n' "$CFG_OUT" | sed -n 3p)
+KEEP_SNAPS=$(printf '%s\n' "$CFG_OUT" | sed -n 4p)
+HAS_KATHBATH=$(printf '%s\n' "$CFG_OUT" | sed -n 5p)
 RUN=${OUT#/content/odia/out/}
 if [ "$RUN" = "$OUT" ] || ! [[ $RUN =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
   echo "out_dir in $CONFIG must be /content/odia/out/RUN, RUN a folder name, not $OUT" >&2
@@ -376,10 +383,27 @@ reaper() {
   fi
 }
 
-# copy_snapshot DIR: copies the snapshot that $OUT/snapshot.sha256 lists into $R/snapshot (sha256 checked), unless it
-# is the one copied last (DIR/have). Returns 1 if the list or a part could not be copied.
+# copy_live_logs DIR DEST: copies training log, dev predictions and run_info alongside each snapshot (best-effort).
+copy_live_logs() {
+  local ct=$1 dest=$2 f
+  mkdir -p "$dest" "$R/live" || return 0
+  for f in train_log.csv dev_predictions.csv run_info.json log.txt; do
+    rm -f "$ct/$f.tmp"
+    if bg "$ct/logdl.out" timeout -k 30 120 colab download -s "$S" "$OUT/$f" "$ct/$f.tmp" && [ -s "$ct/$f.tmp" ]; then
+      cp -f "$ct/$f.tmp" "$dest/$f"
+      mv -f "$ct/$f.tmp" "$R/live/$f"
+    else
+      rm -f "$ct/$f.tmp"
+    fi
+  done
+}
+
+# copy_snapshot DIR: copies the snapshot that $OUT/snapshot.sha256 lists (sha256 checked), unless it is the one copied
+# last (DIR/have). When KEEP_SNAPS == 1, replaces $R/snapshot; when KEEP_SNAPS > 1, stores each step in its own folder
+# $R/snapshots/step-N, copies training logs and dev scores with it, and removes older folders only after the new one
+# passes its checksum. Returns 1 if the list or a part could not be copied.
 copy_snapshot() {
-  local ct=$1 step sha name ok
+  local ct=$1 step sha name ok target old_dir count
   rm -f "$ct/list"
   bg "$ct/dl.out" timeout -k 30 300 colab download -s "$S" "$OUT/snapshot.sha256" "$ct/list" || return 1
   { [ -s "$ct/list" ] && ! cmp -s "$ct/list" "$ct/have"; } || return 0
@@ -403,14 +427,38 @@ copy_snapshot() {
     say "copying the snapshot of step $step failed"
     return 1
   fi
-  if ! { cp -f "$ct/list" "$R/.snapshot-tmp/new/snapshot.sha256" && rm -rf "$R/.snapshot-tmp/old" &&
-    { [ ! -d "$R/snapshot" ] || mv "$R/snapshot" "$R/.snapshot-tmp/old"; } &&
-    mv "$R/.snapshot-tmp/new" "$R/snapshot" && rm -rf "$R/.snapshot-tmp/old"; }; then
-    say "could not put the snapshot of step $step in $R/snapshot"
+  cp -f "$ct/list" "$R/.snapshot-tmp/new/snapshot.sha256" || return 1
+  if ! (cd "$R/.snapshot-tmp/new" && sha256sum -c --quiet snapshot.sha256); then
+    say "snapshot of step $step failed final sha256sum -c: not keeping"
     return 1
   fi
-  cp -f "$ct/list" "$ct/have"
-  say "copied the snapshot of step $step ($(wc -l <"$ct/list") parts, sha256 checked) to $R/snapshot"
+  if [ "$KEEP_SNAPS" -gt 1 ]; then
+    mkdir -p "$R/snapshots" || return 1
+    target="$R/snapshots/step-$step"
+    rm -rf "$target" || return 1
+    mv "$R/.snapshot-tmp/new" "$target" || return 1
+    copy_live_logs "$ct" "$target"
+    # Delete older snapshot folders ONLY AFTER this new one has passed checksum and moved into place.
+    mapfile -t snap_dirs < <(find "$R/snapshots" -mindepth 1 -maxdepth 1 -type d -name 'step-*' -printf '%f\n' | sort -t- -k2,2n)
+    count=${#snap_dirs[@]}
+    if [ "$count" -gt "$KEEP_SNAPS" ]; then
+      for old_dir in "${snap_dirs[@]:0:$((count - KEEP_SNAPS))}"; do
+        rm -rf "$R/snapshots/$old_dir"
+        say "pruned older snapshot $old_dir (keeping $KEEP_SNAPS most recent)"
+      done
+    fi
+    cp -f "$ct/list" "$ct/have"
+    say "copied the snapshot of step $step ($(wc -l <"$ct/list") parts, sha256 checked) + logs to $target"
+  else
+    if ! { rm -rf "$R/.snapshot-tmp/old" &&
+      { [ ! -d "$R/snapshot" ] || mv "$R/snapshot" "$R/.snapshot-tmp/old"; } &&
+      mv "$R/.snapshot-tmp/new" "$R/snapshot" && rm -rf "$R/.snapshot-tmp/old"; }; then
+      say "could not put the snapshot of step $step in $R/snapshot"
+      return 1
+    fi
+    cp -f "$ct/list" "$ct/have"
+    say "copied the snapshot of step $step ($(wc -l <"$ct/list") parts, sha256 checked) to $R/snapshot"
+  fi
 }
 
 # While colab_train.py runs: copy_snapshot every 30 s for the first 20 minutes, then every 2 minutes, and the balance
@@ -748,6 +796,25 @@ if [ "$got_n" != "$n" ] || [ "$got_sha" != "$SHA" ]; then
   exit 1
 fi
 put "$CONFIG" /content/odia/infer_config.json || { say "upload of $CONFIG failed"; exit 1; }
+if [ "$HAS_KATHBATH" -eq 1 ]; then
+  [ -s data/subsets/kathbath-odia-test/manifest.csv ] || { say "missing data/subsets/kathbath-odia-test/manifest.csv"; exit 1; }
+  "$UV_PROJECT_ENVIRONMENT/bin/python" -c '
+import csv, hashlib, json, sys
+from odia_asr.normalize import normalize
+with open(sys.argv[1], encoding="utf-8", newline="") as f:
+    rows = list(csv.DictReader(f))
+spks = sorted({r["client_id"] for r in rows if r.get("client_id")})
+hashes = sorted({hashlib.sha256(normalize(r["sentence"]).encode("utf-8")).hexdigest()
+                 for r in rows if normalize(r["sentence"])})
+out = {"test_clips": len(rows), "test_speakers": spks, "test_norm_sha256": hashes}
+with open(sys.argv[2], "w", encoding="utf-8") as f:
+    json.dump(out, f, indent=2)
+' data/subsets/kathbath-odia-test/manifest.csv "$TMPD/kathbath_test_guard.json" ||
+    { say "failed to build kathbath_test_guard.json"; exit 1; }
+  put "$TMPD/kathbath_test_guard.json" /content/odia/kathbath_test_guard.json ||
+    { say "upload of kathbath_test_guard.json failed"; exit 1; }
+  say "uploaded kathbath_test_guard.json (test-unknown speaker and reference hashes)"
+fi
 say "uploaded $TAR in $n part(s), sha256 checked, and $CONFIG"
 
 # 3. The rate again (colab usage can take a while to count a new machine), then the run. colab exec also ends while the

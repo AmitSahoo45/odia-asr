@@ -70,7 +70,10 @@ import math
 import os
 import platform
 import random
+import re
 import shutil
+import statistics
+import struct
 import subprocess
 import sys
 import tarfile
@@ -78,6 +81,7 @@ import threading
 import time
 import traceback
 import unicodedata
+import urllib.error
 import wave
 from collections import deque
 from pathlib import Path
@@ -117,7 +121,10 @@ DEFAULTS = {
     "measure_steps": 50,  # then time this many steps to project the finish time
     "eval_every_epochs": 0.5,
     "snapshot_every_minutes": 30,
+    "keep_snapshots": 1,
     "dev_spring_clips": 150,
+    "fleurs_dev": None,
+    "kathbath_train": None,
     "max_audio_s": 30.0,
     "max_text_tokens": MAX_TEXT_TOKENS,
     "spec_augment": {"mask_time_prob": 0.05, "mask_time_length": 10, "mask_feature_prob": 0.05,
@@ -188,6 +195,175 @@ def word_error_rate(pairs, normalize) -> dict:
 def hash_order(keys, seed) -> list:
     """keys in a fixed pseudo-random order: by sha1("<seed>:<key>")."""
     return sorted(keys, key=lambda k: hashlib.sha1(f"{seed}:{k}".encode("utf-8")).hexdigest())
+
+
+KATHBATH_NAME = re.compile(r"\d+-(\d+)-[a-z]\.(?:wav|m4a)")
+
+
+def has_digit(text: str) -> bool:
+    return any(ch.isdecimal() for ch in text)
+
+
+def has_latin(text: str) -> bool:
+    return any("LATIN" in unicodedata.name(ch, "") for ch in text)
+
+
+def fleurs_drop_reason(text: str, n_samples: int, n_tokens: int, normalize, max_audio_s: float = 30.0,
+                       max_text_tokens: int = MAX_TEXT_TOKENS):
+    """Reason to drop a FLEURS dev clip, or None to keep it (matches colab_snapshot_eval.py)."""
+    if n_samples > int(max_audio_s * SAMPLE_RATE):
+        return f"over {max_audio_s:g} s"
+    if has_digit(text):
+        return "has digit"
+    if has_latin(text):
+        return "has Latin letter"
+    if n_tokens > max_text_tokens:
+        return f"label over {max_text_tokens} text tokens"
+    if not normalize(text):
+        return "no text after normalisation"
+    return None
+
+
+def kathbath_speaker(clip: str) -> str:
+    """'kathbath-<speaker>' from a Kathbath filename (<utt>-<speaker>-<m/f>.wav|.m4a), or ''."""
+    m = KATHBATH_NAME.fullmatch(clip)
+    return f"kathbath-{m.group(1)}" if m else ""
+
+
+def verify_tar_header(block: bytes):
+    """Validates a 512-byte POSIX/GNU tar header including its checksum. Returns (name, size, typeflag) or None."""
+    if len(block) != 512 or block == b"\x00" * 512:
+        return None
+    if block[257:262] != b"ustar":
+        return None
+    chk_raw = block[148:156].rstrip(b"\x00 ").lstrip(b" ")
+    if not chk_raw:
+        return None
+    try:
+        stored = int(chk_raw, 8)
+    except ValueError:
+        return None
+    calc = sum(block[:148]) + 8 * 32 + sum(block[156:])
+    if stored != calc:
+        return None
+    if block[124] & 0x80:
+        size = int.from_bytes(bytes([block[124] & 0x7F]) + block[125:136], "big")
+    else:
+        sz_raw = block[124:136].rstrip(b"\x00 ").lstrip(b" ")
+        if not sz_raw:
+            size = 0
+        else:
+            try:
+                size = int(sz_raw, 8)
+            except ValueError:
+                return None
+    name = block[0:100].split(b"\x00", 1)[0].decode("utf-8", errors="surrogateescape")
+    prefix = block[345:500].split(b"\x00", 1)[0].decode("utf-8", errors="surrogateescape")
+    if prefix:
+        name = f"{prefix}/{name}"
+    typeflag = chr(block[156])
+    return name, size, typeflag
+
+
+def mp4_duration_s(data: bytes):
+    """Duration in seconds from an MP4/M4A moov->mvhd atom, or None if not found."""
+    def iter_boxes(buf: bytes, start: int, end: int):
+        pos = start
+        while pos + 8 <= end:
+            size = struct.unpack(">I", buf[pos:pos + 4])[0]
+            btype = buf[pos + 4:pos + 8]
+            hdr = 8
+            if size == 1:
+                if pos + 16 > end:
+                    break
+                size = struct.unpack(">Q", buf[pos + 8:pos + 16])[0]
+                hdr = 16
+            elif size == 0:
+                size = end - pos
+            if size < hdr or pos + size > end:
+                break
+            yield btype, pos + hdr, pos + size
+            pos += size
+
+    for btype, start, end in iter_boxes(data, 0, len(data)):
+        if btype == b"moov":
+            for stype, sstart, send in iter_boxes(data, start, end):
+                if stype == b"mvhd":
+                    if sstart + 20 > send:
+                        return None
+                    ver = data[sstart]
+                    if ver == 0 and sstart + 20 <= send:
+                        timescale, dur = struct.unpack(">II", data[sstart + 12:sstart + 20])
+                    elif ver == 1 and sstart + 32 <= send:
+                        timescale, dur = struct.unpack(">IQ", data[sstart + 20:sstart + 32])
+                    else:
+                        return None
+                    return dur / timescale if timescale > 0 else None
+    return None
+
+
+def sample_balanced_by_speaker(items_by_speaker: dict, target_hours: float, seed: int) -> list:
+    """Deterministically samples ~target_hours balanced across speakers via water-filling + round-robin top-up.
+    Each item dict must hold 'id' and 'duration_s'."""
+    target_s = float(target_hours) * 3600.0
+    speakers = sorted(spk for spk, lst in items_by_speaker.items() if lst)
+    if not speakers or target_s <= 0:
+        return []
+    ordered = {}
+    avail = {}
+    for spk in speakers:
+        by_id = {it["id"]: it for it in items_by_speaker[spk]}
+        ordered[spk] = [by_id[cid] for cid in hash_order(list(by_id), seed)]
+        avail[spk] = sum(float(it["duration_s"]) for it in ordered[spk])
+    if sum(avail.values()) <= target_s:
+        return [it for spk in speakers for it in ordered[spk]]
+    # Water-filling: find cap_s such that sum(min(avail[s], cap_s)) == target_s
+    rem_s = target_s
+    rem_spks = sorted(speakers, key=lambda s: avail[s])
+    cap_s = target_s / len(rem_spks)
+    for idx, spk in enumerate(rem_spks):
+        share = rem_s / (len(rem_spks) - idx)
+        if avail[spk] <= share:
+            rem_s -= avail[spk]
+        else:
+            cap_s = share
+            break
+    picked = {spk: [] for spk in speakers}
+    picked_s = {spk: 0.0 for spk in speakers}
+    next_idx = {spk: 0 for spk in speakers}
+    for spk in speakers:
+        lst = ordered[spk]
+        i = 0
+        while i < len(lst) and picked_s[spk] + float(lst[i]["duration_s"]) <= cap_s:
+            picked[spk].append(lst[i])
+            picked_s[spk] += float(lst[i]["duration_s"])
+            i += 1
+        next_idx[spk] = i
+    # Top up round-robin (lowest picked duration first) until total reaches target_s
+    total_s = sum(picked_s.values())
+    while total_s < target_s:
+        cands = [spk for spk in speakers if next_idx[spk] < len(ordered[spk])]
+        if not cands:
+            break
+        spk = min(cands, key=lambda s: (picked_s[s], s))
+        it = ordered[spk][next_idx[spk]]
+        next_idx[spk] += 1
+        picked[spk].append(it)
+        picked_s[spk] += float(it["duration_s"])
+        total_s += float(it["duration_s"])
+    return [it for spk in speakers for it in picked[spk]]
+
+
+def speaker_hour_stats(items: list) -> dict:
+    by_spk = {}
+    for it in items:
+        spk = it["speaker"]
+        by_spk[spk] = by_spk.get(spk, 0.0) + float(it["duration_s"]) / 3600.0
+    if not by_spk:
+        return {"speakers": 0, "min": 0.0, "median": 0.0, "max": 0.0}
+    vals = sorted(by_spk.values())
+    return {"speakers": len(vals), "min": round(vals[0], 3), "median": round(statistics.median(vals), 3),
+            "max": round(vals[-1], 3)}
 
 
 def lr_at(step: int, peak: float, warmup: int, total: int) -> float:
@@ -384,8 +560,9 @@ def train() -> None:
             "end_by": utc(end_by) if end_by else None, "outputs": []}
 
     def save_info():
-        with open(out_dir / "run_info.json", "w", encoding="utf-8") as f:
-            json.dump(info, f, ensure_ascii=False, indent=2)
+        tmp = out_dir / "run_info.json.tmp"
+        tmp.write_text(json.dumps(info, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, out_dir / "run_info.json")
 
     with open(out_dir / "predictions.csv", "w", encoding="utf-8", newline="") as f:
         csv.writer(f, lineterminator="\n").writerow(["model", "clip", "hypothesis", "detected_language"])
@@ -523,6 +700,478 @@ def run(cfg, work_dir, out_dir, log, info, save_info, t_start, end_by) -> None:
     info["spring_other_format"] = other_format
     info["spring_files"] = {"fetched_during_upload": len(early_used), "fetched_here": len(fetched_here)}
 
+    # -- 2b. optional FLEURS Odia dev (same 150 clips as weight-mix job) & Kathbath Odia train (streamed, ~30 h)
+    dev_fleurs = []
+    fleurs_norm_texts = set()
+    early_tok = None
+    if cfg["fleurs_dev"] or cfg["kathbath_train"]:
+        from transformers import WhisperTokenizerFast
+
+        tok_repo = cfg["processor"] or cfg["base_model"]
+        tok_rev = cfg["processor_revision"] if cfg["processor"] else cfg["base_revision"]
+        early_tok = WhisperTokenizerFast.from_pretrained(tok_repo, revision=tok_rev)
+
+    if cfg["fleurs_dev"]:
+        fspec = cfg["fleurs_dev"]
+        t0 = time.time()
+        fdir = work_dir / "fleurs"
+        if fdir.exists():
+            shutil.rmtree(fdir)
+        fdir.mkdir(parents=True)
+        tsv_path = fdir / "dev.tsv"
+        tar_path = fdir / "dev.tar.gz"
+        ci.download(fspec["tsv"]["url"], tsv_path, int(fspec["tsv"]["size"]), fspec["tsv"]["sha256"])
+        ci.download(fspec["audio_tar"]["url"], tar_path, int(fspec["audio_tar"]["size"]), fspec["audio_tar"]["sha256"])
+        f_raw = []
+        seen_f = set()
+        for n, line in enumerate(tsv_path.read_text(encoding="utf-8").splitlines(), start=1):
+            cols = line.split("\t")
+            if len(cols) != 7:
+                raise SystemExit(f"FLEURS dev.tsv line {n}: expected 7 cols, got {len(cols)}")
+            sid, fname, raw_tr, _tr, _chars, nsamples, gender = cols
+            if fname in seen_f:
+                raise SystemExit(f"FLEURS dev.tsv: duplicate clip {fname}")
+            seen_f.add(fname)
+            f_raw.append({"sentence_id": sid, "clip": fname, "reference": raw_tr, "num_samples": int(nsamples)})
+        f_toks = early_tok([label_text(r["reference"]) for r in f_raw], add_special_tokens=False).input_ids
+        f_dropped, f_elig = {}, []
+        for r, ids in zip(f_raw, f_toks, strict=True):
+            reason = fleurs_drop_reason(r["reference"], r["num_samples"], len(ids), normalize,
+                                        float(cfg["max_audio_s"]), max_text)
+            if reason is not None:
+                f_dropped[reason] = f_dropped.get(reason, 0) + 1
+            else:
+                f_elig.append(r)
+        n_fleurs = int(fspec.get("clips", 150))
+        chosen_f = set(hash_order([r["clip"] for r in f_elig], cfg["seed"])[:n_fleurs])
+        picked_f = [r for r in f_elig if r["clip"] in chosen_f]
+        if len(picked_f) != n_fleurs:
+            raise SystemExit(f"FLEURS dev: picked {len(picked_f)}, expected {n_fleurs}")
+        csv_buf = io.StringIO()
+        w_f = csv.writer(csv_buf, lineterminator="\n")
+        w_f.writerow(["set", "clip", "reference"])
+        for r in picked_f:
+            w_f.writerow(["fleurs", r["clip"], r["reference"]])
+        csv_bytes = csv_buf.getvalue().encode("utf-8")
+        got_fsha = hashlib.sha256(csv_bytes).hexdigest()
+        want_fsha = fspec.get("dev_csv_sha256")
+        if want_fsha and got_fsha != want_fsha:
+            raise SystemExit(f"FLEURS dev_fleurs.csv sha256 {got_fsha} != expected {want_fsha}: clip set drifted")
+        (out_dir / "dev_fleurs.csv").write_bytes(csv_bytes)
+        wanted_f = {r["clip"] for r in picked_f}
+        f_audio_map = {}
+        max_samples_f = int(float(cfg["max_audio_s"]) * SAMPLE_RATE)
+        with tarfile.open(tar_path, "r:gz") as tar:
+            for member in tar:
+                if not member.isfile():
+                    continue
+                name = Path(member.name).name
+                if name not in wanted_f:
+                    continue
+                data = tar.extractfile(member).read()
+                samples = wav_int16(data)
+                if samples is None:
+                    y, _sr = librosa.load(io.BytesIO(data), sr=SAMPLE_RATE, mono=True)
+                    samples = to_int16(y)
+                if len(samples) > max_samples_f:
+                    raise SystemExit(f"FLEURS {name}: decoded length {len(samples)} > {max_samples_f}")
+                f_audio_map[name] = samples
+        tar_path.unlink()
+        if len(f_audio_map) != n_fleurs:
+            raise SystemExit(f"FLEURS dev.tar.gz: found {len(f_audio_map)} of {n_fleurs} clips")
+        for r in f_raw:
+            nf = normalize(r["reference"])
+            if nf:
+                fleurs_norm_texts.add(nf)
+        for r in picked_f:
+            dev_fleurs.append({"source": "fleurs", "id": r["clip"], "split": "dev", "text": r["reference"],
+                               "audio": f_audio_map[r["clip"]], "use": "dev", "reason": None})
+        info["fleurs_dev"] = {"clips": len(dev_fleurs), "dev_csv_sha256": got_fsha, "dropped": f_dropped,
+                              "hours": round(sum(len(it["audio"]) for it in dev_fleurs) / SAMPLE_RATE / 3600, 3),
+                              "seconds": round(time.time() - t0, 1)}
+        log(f"FLEURS dev: {len(dev_fleurs)} clips ({info['fleurs_dev']['hours']} h, sha256 verified) in "
+            f"{info['fleurs_dev']['seconds']} s")
+
+    kb_train_items = []
+    if cfg["kathbath_train"]:
+        kspec = cfg["kathbath_train"]
+        t_kb0 = time.time()
+        guard_path = Path(kspec["guard_path"])
+        if not guard_path.is_file():
+            raise SystemExit(f"missing Kathbath guard file {guard_path}")
+        guard = json.loads(guard_path.read_text(encoding="utf-8"))
+        kb_test_speakers = set(guard["test_speakers"])
+        kb_test_norm_hashes = set(guard["test_norm_sha256"])
+        # Cross-check test-unknown speakers from tests/kathbath-odia-test.tar in upload.tar
+        kb_test_tar = work_dir / "tests" / "kathbath-odia-test.tar"
+        if kb_test_tar.is_file():
+            with tarfile.open(kb_test_tar) as tar:
+                t_rows = list(csv.DictReader(io.TextIOWrapper(tar.extractfile("clips.csv"), encoding="utf-8",
+                                                              newline="")))
+            tar_spks = {kathbath_speaker(r["clip"]) for r in t_rows if kathbath_speaker(r["clip"])}
+            if tar_spks != kb_test_speakers:
+                raise SystemExit(f"Kathbath test speakers mismatch: guard {len(kb_test_speakers)} vs tar {len(tar_spks)}")
+
+        def read_exact(stream, n: int) -> bytes:
+            chunks = []
+            left = n
+            while left > 0:
+                buf = stream.read(min(left, 1 << 20))
+                if not buf:
+                    raise EOFError(f"short read: needed {n}, missing {left} bytes")
+                chunks.append(buf)
+                left -= len(buf)
+            return b"".join(chunks)
+
+        def skip_exact(stream, n: int) -> None:
+            left = n
+            while left > 0:
+                buf = stream.read(min(left, 1 << 20))
+                if not buf:
+                    raise EOFError(f"short skip: missing {left} bytes")
+                left -= len(buf)
+
+        def stream_tar(url: str, start_off: int, total_size: int, prefix: str, stop_after_prefix: bool,
+                       state: dict | None = None):
+            """Streams an uncompressed tar from start_off, verifying EVERY 512-byte header checksum."""
+            if start_off > 0:
+                resp = ci.http_get(url, start_off, total_size - 1)
+                cr = resp.headers.get("Content-Range", "")
+                if resp.status != 206 or not cr.startswith(f"bytes {start_off}-"):
+                    resp.close()
+                    raise ValueError(f"{url}: Range from {start_off} gave HTTP {resp.status}, Content-Range={cr!r}")
+            else:
+                resp = ci.http_get(url)
+            headers_ok = 0
+            seen_prefix = False
+            long_name = None
+            try:
+                while True:
+                    hdr = resp.read(512)
+                    if not hdr:
+                        break
+                    if len(hdr) < 512:
+                        hdr += read_exact(resp, 512 - len(hdr))
+                    if hdr == b"\x00" * 512:
+                        if state is not None:
+                            state["ended_cleanly"] = True
+                            state["end_reason"] = "eof"
+                        break
+                    parsed = verify_tar_header(hdr)
+                    if parsed is None:
+                        raise ValueError(f"tar header checksum failed after {headers_ok} headers (start_off={start_off})")
+                    headers_ok += 1
+                    name, size, typeflag = parsed
+                    if long_name is not None:
+                        name = long_name
+                        long_name = None
+                    padded = ((size + 511) // 512) * 512
+                    if typeflag == "L":
+                        raw_ln = read_exact(resp, padded)[:size]
+                        long_name = raw_ln.rstrip(b"\x00").decode("utf-8", errors="surrogateescape")
+                        continue
+                    if name.startswith(prefix):
+                        seen_prefix = True
+                        if typeflag in ("\x00", "0"):
+                            payload = read_exact(resp, padded)[:size]
+                            yield name, payload, headers_ok
+                        elif padded:
+                            skip_exact(resp, padded)
+                    else:
+                        if stop_after_prefix and seen_prefix:
+                            if state is not None:
+                                state["ended_cleanly"] = True
+                                state["end_reason"] = f"next_header:{name}"
+                            break
+                        if padded:
+                            skip_exact(resp, padded)
+            finally:
+                resp.close()
+
+        def range_find_prefix(url: str, total_size: int, prefix: str):
+            """Finds the exact 512-byte start offset of `prefix` in an uncompressed tar via Range probes, verifying
+            tar header checksums. Returns start_off or None on any ambiguity."""
+            target_lang = prefix.split("/")[1]
+            step = 1 << 30  # 1 GiB
+            win = 256 << 10  # 256 KiB per probe (512-byte aligned)
+
+            def probe_at(off: int):
+                end = min(off + win, total_size) - 1
+                with ci.http_get(url, off, end) as r:
+                    if r.status != 206:
+                        raise ValueError(f"HTTP {r.status}")
+                    buf = r.read()
+                langs = set()
+                first_hit = None
+                for p in range(0, len(buf) - 511, 512):
+                    res = verify_tar_header(buf[p:p + 512])
+                    if res is not None:
+                        nm = res[0]
+                        parts = nm.split("/")
+                        if len(parts) >= 2 and parts[0] == "kb_data_clean_m4a" and parts[1]:
+                            langs.add(parts[1])
+                            if first_hit is None:
+                                first_hit = (off + p, nm)
+                return off, langs, first_hit
+
+            offsets = list(range(0, total_size, step))
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                probes = list(pool.map(probe_at, offsets))
+            odia_idxs = [i for i, (_o, ls, _h) in enumerate(probes) if target_lang in ls]
+            if not odia_idxs or odia_idxs != list(range(odia_idxs[0], odia_idxs[-1] + 1)):
+                log(f"Kathbath Range-seek: {target_lang} coarse probes non-contiguous ({odia_idxs}): falling back")
+                return None
+            if odia_idxs[0] == 0:
+                return 0
+            lo = offsets[odia_idxs[0] - 1]
+            hi = offsets[odia_idxs[0]]
+            # Binary search exact transition block where target_lang starts
+            while hi - lo > (512 << 10):
+                mid = ((lo + hi) // 2) & ~511
+                _o, ls, _h = probe_at(mid)
+                if not ls:
+                    log(f"Kathbath Range-seek: no valid tar header at {mid}: falling back")
+                    return None
+                if target_lang in ls:
+                    hi = mid
+                else:
+                    lo = mid
+            # Scan final window linearly block-by-block verifying every tar header checksum
+            scan_start = max(0, lo)
+            scan_end = min(total_size, hi + (512 << 10)) - 1
+            with ci.http_get(url, scan_start, scan_end) as r:
+                if r.status != 206:
+                    return None
+                buf = r.read()
+            prev_lang = None
+            for p in range(0, len(buf) - 511, 512):
+                res = verify_tar_header(buf[p:p + 512])
+                if res is None:
+                    continue
+                nm = res[0]
+                if nm.startswith(prefix):
+                    if prev_lang is None and scan_start + p > 0:
+                        log("Kathbath Range-seek: no preceding verified header before prefix: falling back")
+                        return None
+                    log(f"Kathbath Range-seek: found {prefix} at offset {scan_start + p} "
+                        f"(after {prev_lang!r}, first header {nm!r})")
+                    return scan_start + p
+                parts = nm.split("/")
+                if len(parts) >= 2 and parts[0] == "kb_data_clean_m4a":
+                    prev_lang = parts[1]
+            return None
+
+        # 1) Stream transcripts_n2w.tar (209 MB) to get Odia train transcripts
+        t_tr0 = time.time()
+        tr_text = None
+        for nm, payload, _hc in stream_tar(kspec["transcripts_url"], 0, int(kspec["transcripts_size"]),
+                                           kspec["transcripts_member"], True):
+            if nm == kspec["transcripts_member"]:
+                tr_text = payload.decode("utf-8")
+                break
+        if tr_text is None:
+            raise SystemExit(f"missing {kspec['transcripts_member']} in {kspec['transcripts_url']}")
+        kb_rows = []
+        seen_kb = set()
+        for line_no, line in enumerate(tr_text.splitlines(), start=1):
+            if not line.strip():
+                continue
+            parts = line.split("\t", 1)
+            if len(parts) != 2:
+                raise SystemExit(f"Kathbath transcript line {line_no}: expected tab-separated clip and text")
+            clip, text = parts[0].strip(), parts[1].strip()
+            if clip in seen_kb:
+                raise SystemExit(f"Kathbath transcript duplicate clip {clip}")
+            seen_kb.add(clip)
+            spk = kathbath_speaker(clip)
+            if not spk:
+                raise SystemExit(f"Kathbath clip {clip}: cannot parse speaker ID")
+            kb_rows.append({"id": clip, "speaker": spk, "text": text})
+        log(f"Kathbath transcripts: {len(kb_rows)} Odia train rows read in {time.time() - t_tr0:.1f} s")
+
+        # 2) Text & speaker contamination filtering (items 5 & 6)
+        kb_toks = early_tok([label_text(r["text"]) for r in kb_rows], add_special_tokens=False).input_ids
+        kb_dropped = {
+            "test_unknown_speaker": 0,
+            "matches_kathbath_test_text": 0,
+            "matches_fleurs_dev_text": 0,
+            "label_over_445_tokens": 0,
+            "empty_after_normalize": 0,
+            "missing_audio": 0,
+            "over_30s": 0,
+            "decode_failed": 0,
+            "decoded_over_30s": 0,
+        }
+        kb_text_ok = {}
+        for r, ids in zip(kb_rows, kb_toks, strict=True):
+            norm = normalize(r["text"])
+            if r["speaker"] in kb_test_speakers:
+                kb_dropped["test_unknown_speaker"] += 1
+            elif not norm:
+                kb_dropped["empty_after_normalize"] += 1
+            elif hashlib.sha256(norm.encode("utf-8")).hexdigest() in kb_test_norm_hashes:
+                kb_dropped["matches_kathbath_test_text"] += 1
+            elif norm in fleurs_norm_texts:
+                kb_dropped["matches_fleurs_dev_text"] += 1
+            elif len(ids) > max_text:
+                kb_dropped["label_over_445_tokens"] += 1
+            else:
+                r["ids"] = ids
+                kb_text_ok[r["id"]] = r
+        log(f"Kathbath text/speaker filters: {len(kb_text_ok)}/{len(kb_rows)} kept; dropped={kb_dropped}")
+
+        # 3) Stream Odia train .m4a audio from train_audio.tar (Range-seek once if verified, else sequential stream)
+        kb_m4a_dir = work_dir / "kb_m4a"
+        if kb_m4a_dir.exists():
+            shutil.rmtree(kb_m4a_dir)
+        kb_m4a_dir.mkdir(parents=True)
+        audio_url = kspec["audio_url"]
+        audio_size = int(kspec["audio_size"])
+        train_prefix = kspec["audio_train_prefix"]
+        fetch_mode = "sequential-stream"
+        headers_verified = 0
+        m4a_durations = {}
+
+        def fetch_odia_audio(start_off: int, stop_after: bool):
+            nonlocal headers_verified
+            found = {}
+            hcount = 0
+            st = {"ended_cleanly": False, "end_reason": "incomplete"}
+            for nm, payload, hc in stream_tar(audio_url, start_off, audio_size, kspec["audio_prefix"], stop_after, st):
+                hcount = hc
+                if not nm.startswith(train_prefix):
+                    continue
+                clip = nm[len(train_prefix):]
+                if "/" in clip or clip not in kb_text_ok:
+                    continue
+                (kb_m4a_dir / clip).write_bytes(payload)
+                found[clip] = mp4_duration_s(payload)
+                if len(found) % 10000 == 0:
+                    log(f"streamed {len(found)}/{len(kb_text_ok)} Odia Kathbath clips ({hcount} headers verified)")
+            headers_verified = hcount
+            return found, st
+
+        t_au0 = time.time()
+        start_off = None
+        try:
+            start_off = range_find_prefix(audio_url, audio_size, kspec["audio_prefix"])
+        except Exception as e:
+            log(f"Kathbath Range-seek failed ({type(e).__name__}: {e}): falling back to sequential stream")
+            start_off = None
+        if start_off is not None:
+            try:
+                m4a_durations, st = fetch_odia_audio(start_off, stop_after=True)
+                min_ok = int(0.99 * len(kb_text_ok))
+                if st["ended_cleanly"] and len(m4a_durations) >= min_ok:
+                    fetch_mode = "range-seek"
+                    log(f"Kathbath Range-seek clean boundary ({st['end_reason']})")
+                else:
+                    log(f"Kathbath Range-seek found {len(m4a_durations)}/{len(kb_text_ok)} clips "
+                        f"(ended_cleanly={st['ended_cleanly']}, reason={st['end_reason']}): "
+                        f"falling back to sequential stream")
+                    shutil.rmtree(kb_m4a_dir)
+                    kb_m4a_dir.mkdir(parents=True)
+                    m4a_durations = {}
+            except Exception as e:
+                log(f"Kathbath Range-seek stream error ({type(e).__name__}: {e}): falling back to sequential stream")
+                shutil.rmtree(kb_m4a_dir)
+                kb_m4a_dir.mkdir(parents=True)
+                m4a_durations = {}
+        if not m4a_durations:
+            fetch_mode = "sequential-stream"
+            m4a_durations, _st = fetch_odia_audio(0, stop_after=False)
+        log(f"Kathbath audio fetched via {fetch_mode} ({len(m4a_durations)}/{len(kb_text_ok)} clips, "
+            f"{headers_verified} tar headers verified) in {time.time() - t_au0:.1f} s")
+
+        # 4) Ensure ffmpeg exists, resolve any missing mvhd durations, filter > 30 s, and sample ~30 h balanced
+        if not shutil.which("ffmpeg"):
+            subprocess.run(["apt-get", "update", "-qq"], check=True)
+            subprocess.run(["apt-get", "install", "-y", "-qq", "ffmpeg"], check=True)
+        kb_by_spk = {}
+        max_audio_s = float(cfg["max_audio_s"])
+        for clip, r in kb_text_ok.items():
+            if clip not in m4a_durations:
+                kb_dropped["missing_audio"] += 1
+                continue
+            dur = m4a_durations[clip]
+            if dur is None:
+                p = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
+                                    "-of", "default=noprint_wrappers=1:nokey=1", str(kb_m4a_dir / clip)],
+                                   capture_output=True, text=True)
+                try:
+                    dur = float(p.stdout.strip())
+                except ValueError:
+                    kb_dropped["decode_failed"] += 1
+                    continue
+            if dur > max_audio_s:
+                kb_dropped["over_30s"] += 1
+                continue
+            r["duration_s"] = dur
+            kb_by_spk.setdefault(r["speaker"], []).append(r)
+        eligible_kb = [r for lst in kb_by_spk.values() for r in lst]
+        sampled_kb = sample_balanced_by_speaker(kb_by_spk, float(kspec["target_hours"]), int(cfg["seed"]))
+
+        # 5) Decode ONLY the sampled .m4a clips to 16 kHz mono int16 across all CPUs, then delete kb_m4a_dir
+        t_dec0 = time.time()
+        max_samples_kb = int(max_audio_s * SAMPLE_RATE)
+
+        def decode_m4a(r):
+            p = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-i", str(kb_m4a_dir / r["id"]),
+                                "-f", "s16le", "-ac", "1", "-ar", str(SAMPLE_RATE), "pipe:1"],
+                               capture_output=True)
+            if p.returncode != 0 or not p.stdout:
+                return r, None
+            arr = np.frombuffer(p.stdout, dtype="<i2").copy()
+            return r, arr
+
+        decoded_kb = []
+        with ThreadPoolExecutor(max_workers=cpus, thread_name_prefix="kb-dec") as pool:
+            for n, (r, arr) in enumerate(pool.map(decode_m4a, sampled_kb), start=1):
+                if arr is None or len(arr) == 0:
+                    kb_dropped["decode_failed"] += 1
+                elif len(arr) > max_samples_kb:
+                    kb_dropped["decoded_over_30s"] += 1
+                else:
+                    r["duration_s"] = len(arr) / SAMPLE_RATE
+                    decoded_kb.append({"source": "kathbath", "id": r["id"], "split": "train", "text": r["text"],
+                                       "speaker": r["speaker"], "duration_s": r["duration_s"], "audio": arr})
+                if n % 4000 == 0:
+                    log(f"decoded {n}/{len(sampled_kb)} sampled Kathbath clips")
+        shutil.rmtree(kb_m4a_dir, ignore_errors=True)
+
+        kb_train_items = decoded_kb
+        sampled_hours = round(sum(it["duration_s"] for it in kb_train_items) / 3600.0, 3)
+        spk_stats = speaker_hour_stats(kb_train_items)
+        sampled_spks = {it["speaker"] for it in kb_train_items}
+        overlap = sorted(sampled_spks & kb_test_speakers)
+        info["kathbath_train"] = {
+            "fetch_mode": fetch_mode,
+            "headers_verified": headers_verified,
+            "total_transcript_rows": len(kb_rows),
+            "eligible_clips": len(eligible_kb),
+            "eligible_hours": round(sum(r["duration_s"] for r in eligible_kb) / 3600.0, 3),
+            "eligible_speakers": len(kb_by_spk),
+            "sampled_clips": len(kb_train_items),
+            "sampled_hours": sampled_hours,
+            "sampled_speakers": spk_stats["speakers"],
+            "hours_per_speaker": {"min": spk_stats["min"], "median": spk_stats["median"], "max": spk_stats["max"]},
+            "dropped": kb_dropped,
+            "test_speaker_overlap": overlap,
+            "decode_s": round(time.time() - t_dec0, 1),
+            "total_s": round(time.time() - t_kb0, 1),
+        }
+        save_info()
+        log(f"KATHBATH TRAIN SUMMARY: mode={fetch_mode}, clips={len(kb_train_items)}, hours={sampled_hours}, "
+            f"speakers={spk_stats['speakers']}, hours_per_speaker(min={spk_stats['min']}, "
+            f"median={spk_stats['median']}, max={spk_stats['max']}), dropped={json.dumps(kb_dropped)}, "
+            f"test_speaker_overlap={overlap}")
+        if overlap:
+            raise SystemExit(f"STOP: sampled Kathbath speakers overlap test-unknown: {overlap}")
+        min_h, max_h = float(kspec.get("min_hours", 27.0)), float(kspec.get("max_hours", 33.0))
+        if not (min_h <= sampled_hours <= max_h):
+            raise SystemExit(f"STOP: sampled Kathbath hours {sampled_hours} outside [{min_h}, {max_h}]")
+        items.extend(kb_train_items)
+
     # -- 3. labels and the clips to use
     import torch
     import torch.nn.functional as F
@@ -613,11 +1262,15 @@ def run(cfg, work_dir, out_dir, log, info, save_info, t_start, end_by) -> None:
     def hours(rows):
         return round(sum(len(it["audio"]) for it in rows) / SAMPLE_RATE / 3600, 2)
 
-    dev_audio_s = sum(len(it["audio"]) for it in dev_cv + dev_spring) / SAMPLE_RATE
+    dev_audio_s = sum(len(it["audio"]) for it in dev_cv + dev_spring + dev_fleurs) / SAMPLE_RATE
+    train_sources = ("cv", "spring", "kathbath") if cfg["kathbath_train"] else ("cv", "spring")
+    dev_counts = {"cv": len(dev_cv), "spring": len(dev_spring)}
+    if dev_fleurs:
+        dev_counts["fleurs"] = len(dev_fleurs)
     info["data"] = {
-        "train_clips": {s: sum(it["source"] == s for it in train_items) for s in ("cv", "spring")},
-        "train_hours": {s: hours([it for it in train_items if it["source"] == s]) for s in ("cv", "spring")},
-        "dev_clips": {"cv": len(dev_cv), "spring": len(dev_spring)},
+        "train_clips": {s: sum(it["source"] == s for it in train_items) for s in train_sources},
+        "train_hours": {s: hours([it for it in train_items if it["source"] == s]) for s in train_sources},
+        "dev_clips": dev_counts,
         "dev_hours": round(dev_audio_s / 3600, 3),
         "dropped": dropped,
         "max_text_tokens": max_text,
@@ -904,14 +1557,17 @@ def run(cfg, work_dir, out_dir, log, info, save_info, t_start, end_by) -> None:
         nonlocal best, best_state
         t0 = time.time()
         result = {"step": step}
-        for name, rows in (("cv", dev_cv), ("spring", dev_spring)):
+        dev_sets = [("cv", dev_cv), ("spring", dev_spring)]
+        if dev_fleurs:
+            dev_sets.append(("fleurs", dev_fleurs))
+        for name, rows in dev_sets:
             if not rows:
                 continue
             hyps = transcribe_rows(rows)
             result[name] = word_error_rate([(it["text"], h) for it, h in zip(rows, hyps)], normalize)
             dev_writer.writerows([step, name, it["id"], it["text"], h] for it, h in zip(rows, hyps))
         dev_file.flush()
-        wers = [result[s]["wer"] for s in ("cv", "spring") if s in result and result[s]["wer"] is not None]
+        wers = [result[s]["wer"] for s, _ in dev_sets if s in result and result[s]["wer"] is not None]
         if not wers:
             raise SystemExit("no dev clips with words to choose the weights by")
         result["mean_wer"] = sum(wers) / len(wers)
@@ -924,7 +1580,7 @@ def run(cfg, work_dir, out_dir, log, info, save_info, t_start, end_by) -> None:
         info["evals"].append(result)
         info["best"] = best
         save_info()
-        log(f"dev at step {step}: " + ", ".join(f"{s} WER {result[s]['wer']:.4f}" for s in ("cv", "spring")
+        log(f"dev at step {step}: " + ", ".join(f"{s} WER {result[s]['wer']:.4f}" for s, _ in dev_sets
                                                   if s in result) + f"; mean {result['mean_wer']:.4f} "
             f"(best {best['wer']:.4f} at step {best['step']}); {timing['eval_s']:.0f} s")
 
@@ -1095,6 +1751,8 @@ def run(cfg, work_dir, out_dir, log, info, save_info, t_start, end_by) -> None:
     outputs = list(model_parts)
     for name in ("train_log.csv", "dev_predictions.csv", "train_items.csv.gz"):
         outputs.append((sha256_of(out_dir / name), name))
+    if (out_dir / "dev_fleurs.csv").is_file():
+        outputs.append((sha256_of(out_dir / "dev_fleurs.csv"), "dev_fleurs.csv"))
     write_sha256_list(out_dir / "outputs.sha256", outputs)
     info["outputs"] = [name for _sha, name in outputs]
     info["model"] = {"folder": model_dir.name, "parts": len(model_parts), "best": best}

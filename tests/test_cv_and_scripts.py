@@ -489,3 +489,65 @@ def test_colab_snapshot_eval_job_refuses_bad_mix_weights(tmp_path, steps, mix, m
     assert result.returncode == 2, result.stderr
     assert message in result.stderr
     assert not (tmp_path / ".cache").exists()
+
+
+# ---- Run C: Kathbath tar header check, MP4 duration, and speaker-balanced sampler ----
+
+def test_colab_train_tar_header_verification_and_corruption_rejection():
+    import io
+    g = train_module()
+    verify = g["verify_tar_header"]
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tar:
+        info = tarfile.TarInfo("kb_data_clean_m4a/odia/train/8444-12-f.m4a")
+        payload = b"hello world"
+        info.size = len(payload)
+        tar.addfile(info, io.BytesIO(payload))
+    hdr = buf.getvalue()[:512]
+    assert verify(hdr) == ("kb_data_clean_m4a/odia/train/8444-12-f.m4a", len(payload), "0")
+    # Flip one byte in the header -> checksum must fail
+    corrupted = bytearray(hdr)
+    corrupted[5] ^= 0x01
+    assert verify(bytes(corrupted)) is None
+    assert verify(b"\x00" * 512) is None
+    assert g["kathbath_speaker"]("844424930358289-770-f.m4a") == "kathbath-770"
+    assert g["kathbath_speaker"]("844424930358289-770-m.wav") == "kathbath-770"
+    assert g["kathbath_speaker"]("weird.m4a") == ""
+
+
+def test_colab_train_mp4_duration_parser():
+    import struct
+    g = train_module()
+    # Version 0 mvhd: timescale=16000, duration=80000 -> 5.0 s
+    mvhd_v0 = bytes([0, 0, 0, 0]) + b"\x00" * 8 + struct.pack(">II", 16000, 80000) + b"\x00" * 80
+    mvhd_box = struct.pack(">I", 8 + len(mvhd_v0)) + b"mvhd" + mvhd_v0
+    moov_box = struct.pack(">I", 8 + len(mvhd_box)) + b"moov" + mvhd_box
+    ftyp_box = struct.pack(">I", 12) + b"ftyp" + b"M4A "
+    assert g["mp4_duration_s"](ftyp_box + moov_box) == pytest.approx(5.0)
+    # Version 1 mvhd: timescale=48000, duration=480000 -> 10.0 s
+    mvhd_v1 = bytes([1, 0, 0, 0]) + b"\x00" * 16 + struct.pack(">IQ", 48000, 480000) + b"\x00" * 80
+    mvhd_box1 = struct.pack(">I", 8 + len(mvhd_v1)) + b"mvhd" + mvhd_v1
+    moov_box1 = struct.pack(">I", 8 + len(mvhd_box1)) + b"moov" + mvhd_box1
+    assert g["mp4_duration_s"](ftyp_box + moov_box1) == pytest.approx(10.0)
+    assert g["mp4_duration_s"](b"not an mp4") is None
+
+
+def test_colab_train_balanced_speaker_sampling_waterfills_deterministically():
+    g = train_module()
+    sample = g["sample_balanced_by_speaker"]
+    # Speaker A has 0.5 h (180 clips x 10 s), B has 5 h (1800 clips x 10 s), C has 5 h (1800 clips x 10 s)
+    # Target 3.0 h -> A contributes all 0.5 h; B and C split remaining 2.5 h -> 1.25 h each
+    by_spk = {
+        "spkA": [{"id": f"a-{i}", "speaker": "spkA", "duration_s": 10.0} for i in range(180)],
+        "spkB": [{"id": f"b-{i}", "speaker": "spkB", "duration_s": 10.0} for i in range(1800)],
+        "spkC": [{"id": f"c-{i}", "speaker": "spkC", "duration_s": 10.0} for i in range(1800)],
+    }
+    picked = sample(by_spk, target_hours=3.0, seed=0)
+    assert picked == sample(by_spk, target_hours=3.0, seed=0)  # deterministic
+    stats = g["speaker_hour_stats"](picked)
+    assert stats["speakers"] == 3
+    assert stats["min"] == pytest.approx(0.5, abs=0.01)
+    assert stats["median"] == pytest.approx(1.25, abs=0.01)
+    assert stats["max"] == pytest.approx(1.25, abs=0.01)
+    total_h = sum(it["duration_s"] for it in picked) / 3600.0
+    assert 2.99 <= total_h <= 3.02
