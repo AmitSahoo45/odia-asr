@@ -1,6 +1,7 @@
 # Odia speech recognition with Whisper
 
-**Published model (Run C, MIT):** [aksabar/whisper-medium-odia-c1](https://huggingface.co/aksabar/whisper-medium-odia-c1) on Hugging Face.
+- **Published model (Run C, MIT):** [aksabar/whisper-medium-odia-c1](https://huggingface.co/aksabar/whisper-medium-odia-c1) on Hugging Face
+- **Live demo (ZeroGPU Space):** [aksabar/odia-speech-to-text](https://huggingface.co/spaces/aksabar/odia-speech-to-text)
 
 The goal is to fine-tune OpenAI's Whisper to transcribe spoken Odia, including Odia mixed with English.
 
